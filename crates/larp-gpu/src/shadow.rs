@@ -279,6 +279,22 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// Lower card-copy cap on < 10 GiB GPUs (e.g. 6/8 GB cards) to leave more
+/// dedicated VRAM headroom for textures and frame generation (vodka#4834).
+const TIGHT_CARD_MOST: u64 = 768 << 20;
+const TIGHT_VRAM_UNDER: u64 = 10 << 30;
+
+fn tight_vram(budget: u64) -> bool {
+    budget != 0 && budget < TIGHT_VRAM_UNDER
+}
+
+fn current_budget() -> u64 {
+    crate::cardmem::figures().map_or(0, |f| f.system)
+}
+
+fn card_copy_cap(budget: u64) -> u64 {
+    if tight_vram(budget) { TIGHT_CARD_MOST } else { CARD_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -327,7 +343,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_copy_cap(current_budget()));
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -6494,6 +6510,20 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tight_card_copy_cap_follows_an_explicit_10_gib_budget_threshold() {
+        const GIB: u64 = 1 << 30;
+        assert!(!tight_vram(0));
+        assert!(tight_vram(5093 << 20));
+        assert!(tight_vram(6656 << 20));
+        assert!(tight_vram((10 * GIB) - 1));
+        assert!(!tight_vram(10 * GIB));
+        assert!(!tight_vram(11 * GIB));
+        assert_eq!(card_copy_cap(5093 << 20), 768 << 20);
+        assert_eq!(card_copy_cap(6656 << 20), 768 << 20);
+        assert_eq!(card_copy_cap(11 * GIB), 1024 << 20);
+    }
 
     #[test]
     fn fault_lookup_skips_either_busy_shadow_table() {

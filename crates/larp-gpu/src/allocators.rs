@@ -384,6 +384,9 @@ fn take(
     taken: bool,
     home: Option<&Arc<Home<Arc<Pooled>>>>,
 ) -> windows::core::Result<Arc<Pooled>> {
+    // Read, and logged, before any allocator is freed: the first may be freed as its thread ends
+    // ([`Taken`]'s drop), when a log line can find the thread's log buffer gone and abort.
+    allocator_recycle_on();
     let kept = if let Some(h) = home {
         h.pop(kind, &HOME_FREE_COUNT)
     } else if !allocator_affine_on() {

@@ -948,11 +948,16 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let status_code = unsafe {
         (api.xell_marker)(r.contexts.xell(), r.id, XELL_PRESENT_END);
-        (api.last_status)(r.contexts.fg, &mut status);
-    }
+        (api.last_status)(r.contexts.fg, &mut status)
+    };
     r.id = r.id.wrapping_add(1);
+    if status_code != SUCCESS {
+        SHOWN_EACH.store(0, Relaxed);
+        sleep(api, r);
+        return;
+    }
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
     sleep(api, r);
@@ -963,6 +968,7 @@ pub(crate) fn after_present() {
         if SAID.fetch_add(1, Relaxed) < 20 {
             tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
+        SHOWN_EACH.store(0, Relaxed);
         set_enabled(api, r, false);
         return;
     }
@@ -971,6 +977,8 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    } else {
+        SHOWN_EACH.store(0, Relaxed);
     }
 }
 #[cfg(test)]

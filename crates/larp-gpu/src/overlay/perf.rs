@@ -722,15 +722,17 @@ mod sampler {
             // the card once it is used.
             rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
+                let figures = crate::cardmem::figures();
+                let budget = figures.map_or(g[0][0], |f| f.budget);
+                let target = figures.map_or(g[0][0], |f| f.target());
+                let over = |group: [u64; 4], limit: u64| if group[1] > limit { Tone::Fixed } else { Tone::Value };
+                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(budget)), over(g[0], budget)));
+                memory(&mut rows, budget, g[0][1]);
                 if g[1][1] >= 1 << 29 {
                     rows.push(line(
                         larp_core::i18n::text("perf.shared"),
                         format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
-                        over(g[1]),
+                        over(g[1], g[1][0]),
                     ));
                 }
             }

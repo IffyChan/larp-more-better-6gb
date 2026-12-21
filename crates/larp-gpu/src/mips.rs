@@ -1044,6 +1044,11 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+    // The texture holds the levels from the size cap's on where that is
+    // later (`capped_first`); the handle's target stays the title's level.
+    let title_first = first;
+    let first = capped_first(r, first);
+    let new = (new.0.max(first), new.1.max(first));
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -1065,7 +1070,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     }
     let id = r.next_change;
     r.next_change += 1;
-    r.target = first;
+    r.target = title_first;
     r.changes.push_back(Change {
         id,
         first,
@@ -2031,6 +2036,47 @@ fn relocated(
     r
 }
 
+// A CPU reader needs tight element rows (block rows for BC). Detile once
+// into cached memory, then stream the same rows to the upload footprint.
+// The existing CPU image represents one plane only. Leave volumes and
+// incompatible footprints to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1 || f.Depth != 1 || part.rows != m.height
+        || row_bytes != row as u64 || pitch < row
+    {
+        return None;
+    }
+    // GetCopyableFootprints need not include padding after the last row.
+    let rows = m.height as usize;
+    let span = (rows - 1).checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        dst.write_copy_of_slice(&image);
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].write_copy_of_slice(src);
+        }
+    }
+    Some(image)
+}
+
+#[cfg(test)]
+mod cpu_mip_tests;
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -2183,11 +2229,24 @@ fn detile(
         };
         let these: Vec<_> =
             parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: the allocation above reserves n bytes at this
+                // part's offset. No other part overlaps this footprint.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
+                };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -2203,8 +2262,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish only after all the other levels in this slice succeeded.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -5752,3 +5813,63 @@ mod wddm_spill_tests {
         );
     }
 }
+
+/// The first title level a change of `r` to the levels from `first` holds
+/// under the texture size cap (`crate::cardmem::texture_max`): the first
+/// level from `first` on no wider and no higher than the cap, the coarsest
+/// at most. With no cap, and for a texture the title's CPU reads, a shifted
+/// (cube) range, a volume or an array, `first`.
+fn capped_first(r: &Record, first: u32) -> u32 {
+    let cap = crate::cardmem::texture_max();
+    if cap == 0 || r.range.cpu_read || r.range.shifted {
+        return first;
+    }
+    let Some(shape) = crate::texevents::handle_shape(&r.key, 0) else { return first };
+    let desc = &shape.layout().desc;
+    if desc.dimension != larp_formats::texture::Dimension::Tex2d || desc.depth > 1 || desc.mips == 0 {
+        return first;
+    }
+    let level = cap_level(u64::from(desc.width), u64::from(desc.height), u32::from(desc.mips), first, cap);
+    if level > first {
+        CAPPED[0].fetch_add(1, Relaxed);
+        CAPPED[1].fetch_add(u64::from(level - first), Relaxed);
+    }
+    level
+}
+
+/// The first level from `first` on of a 2D texture of `width` x `height`
+/// with `mips` levels whose larger side is no more than `cap` texels; the
+/// coarsest level at most, `first` itself past it.
+fn cap_level(width: u64, height: u64, mips: u32, first: u32, cap: u32) -> u32 {
+    let mut level = first;
+    while level + 1 < mips && (width >> level).max(height >> level) > u64::from(cap) {
+        level += 1;
+    }
+    level
+}
+
+#[cfg(test)]
+mod cap_level_tests {
+    use super::cap_level;
+
+    #[test]
+    fn the_cap_takes_off_only_the_levels_above_it() {
+        // 8192x8192 with 14 levels under a 2048 cap: from level 2.
+        assert_eq!(cap_level(8192, 8192, 14, 0, 2048), 2);
+        // The larger side counts.
+        assert_eq!(cap_level(4096, 1024, 13, 0, 2048), 1);
+        // At or under the cap: whole.
+        assert_eq!(cap_level(2048, 2048, 12, 0, 2048), 0);
+        assert_eq!(cap_level(512, 256, 10, 0, 2048), 0);
+        // Already past the cap: the title's level stays.
+        assert_eq!(cap_level(8192, 8192, 14, 3, 2048), 3);
+        // Never past the coarsest level, and no underflow with one level.
+        assert_eq!(cap_level(8192, 8192, 2, 0, 256), 1);
+        assert_eq!(cap_level(8192, 8192, 1, 0, 256), 0);
+        assert_eq!(cap_level(4096, 4096, 0, 0, 1024), 0);
+    }
+}
+
+/// Since the start: changes the size cap moved to a coarser first level,
+/// and the levels it moved them by ([`capped_first`]).
+static CAPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

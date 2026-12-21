@@ -90,9 +90,10 @@ fn link(id: SettingId) -> Link {
         },
         SettingId::Reflex => Link::Latency,
         SettingId::Refresh => Link::Opt { key: "frame_rate", picks: &["unlimited", "30", "40", "60", "120", "240"] },
-        SettingId::TextureDetail => {
-            Link::Opt { key: "texture_detail", picks: &["full", "1 level down", "2 levels down"] }
-        }
+        SettingId::TextureDetail => Link::Opt {
+            key: "texture_detail",
+            picks: &["full", "auto", "max 4096 px", "max 2048 px", "max 1024 px", "1 level down", "2 levels down"],
+        },
         SettingId::MotionBlur => Link::MotionBlur,
         SettingId::HdrPeak => Link::Opt {
             key: "hdr_peak_nits",

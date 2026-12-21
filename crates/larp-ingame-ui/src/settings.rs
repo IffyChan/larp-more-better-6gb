@@ -949,7 +949,7 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
         advanced: false,
         when: When::Now,
         control: Control::Choice,
-        options: &["Full", "1 level down", "2 levels down"],
+        options: &["Full", "Auto", "Max 4096 px", "Max 2048 px", "Max 1024 px", "1 level down", "2 levels down"],
         default: 0,
         blurb: [
             "Lower detail frees video memory and steadies the frame rate.",
@@ -3302,7 +3302,7 @@ mod tests {
 
     #[test]
     fn the_new_live_rows_carry_their_choices_and_timing() {
-        assert_eq!(SettingId::TextureDetail.spec().options, &["Full", "1 level down", "2 levels down"]);
+        assert_eq!(SettingId::TextureDetail.spec().options, &["Full", "Auto", "Max 4096 px", "Max 2048 px", "Max 1024 px", "1 level down", "2 levels down"]);
         assert_eq!(SettingId::TextureDetail.spec().when, When::Now);
         assert_eq!(SettingId::MotionBlur.spec().when, When::Reset);
         assert_eq!(SettingId::MotionBlur.spec().control, Control::Choice);

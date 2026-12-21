@@ -471,7 +471,7 @@ fn texture_detail_motion_blur_and_the_rr_mode_round_trip_through_settings_ini() 
     assert_eq!(fresh_boot.get(SettingId::RrMode), 0, "an unset rr_mode reads as Auto");
     assert_eq!(fresh_boot.known(SettingId::RrMode), Some(0), "an unset rr_mode is a known Auto");
     assert_eq!(fresh_boot.label(SettingId::RrMode), "Auto");
-    assert_eq!(change(&mut s, SettingId::TextureDetail, 2), Ok(Takes::Now));
+    assert_eq!(change(&mut s, SettingId::TextureDetail, 6), Ok(Takes::Now));
     assert_eq!(change(&mut s, SettingId::MotionBlur, 6), Ok(Takes::Reset));
     let rr_takes = if larp_gpu::dlss::live() { Takes::Reset } else { Takes::Start };
     assert_eq!(change(&mut s, SettingId::RrMode, 3), Ok(rr_takes), "a frame reset where DLSS is live, else the next start");
@@ -484,7 +484,7 @@ fn texture_detail_motion_blur_and_the_rr_mode_round_trip_through_settings_ini() 
         assert!(ini.lines().any(|l| l.trim() == line), "{line} missing from {ini}");
     }
     let next = boot_from(&fresh(path.clone()));
-    assert_eq!(next.get(SettingId::TextureDetail), 2);
+    assert_eq!(next.get(SettingId::TextureDetail), 6);
     assert_eq!(next.label(SettingId::MotionBlur), "200%");
     assert_eq!(next.get(SettingId::RrMode), 3);
 
@@ -496,7 +496,7 @@ fn texture_detail_motion_blur_and_the_rr_mode_round_trip_through_settings_ini() 
     let reloaded = boot_from(&fresh(path));
     assert_eq!(reloaded.known(SettingId::RrMode), Some(0), "Auto stays known after a reload");
     assert_eq!(reloaded.label(SettingId::RrMode), "Auto");
-    assert_eq!(apply(&mut s, SettingId::TextureDetail, 3), Err(HostError::Rejected));
+    assert_eq!(apply(&mut s, SettingId::TextureDetail, 7), Err(HostError::Rejected));
     assert_eq!(apply(&mut s, SettingId::RrMode, 6), Err(HostError::Rejected));
 }
 
@@ -506,7 +506,7 @@ fn texture_detail_and_the_rr_mode_fixed_by_the_environment_are_refused() {
     let mut s = fresh(path.clone());
     s.store.lock_policy.benchmark = true;
     for (key, id, env, v) in [
-        ("texture_detail", SettingId::TextureDetail, ("1", 1.0), 2),
+        ("texture_detail", SettingId::TextureDetail, ("1", 1.0), 6),
         ("rr_mode", SettingId::RrMode, ("0.5", 0.5), 1),
     ] {
         let o = s.opts.iter().position(|o| o.def.key == key).expect("option");
@@ -518,7 +518,7 @@ fn texture_detail_and_the_rr_mode_fixed_by_the_environment_are_refused() {
     }
     assert!(!path.exists(), "nothing is written for a refused change");
     let shown = boot_from(&s);
-    assert_eq!(shown.get(SettingId::TextureDetail), 1, "the overlay shows what LARP_TEXTURE_DETAIL set");
+    assert_eq!(shown.get(SettingId::TextureDetail), 5, "the overlay shows what LARP_TEXTURE_DETAIL set");
     assert_eq!(shown.get(SettingId::RrMode), 4, "the overlay shows what LARP_DLSS_RR_SCALE set");
 }
 

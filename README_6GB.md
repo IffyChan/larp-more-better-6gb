@@ -25,15 +25,15 @@ The repository keeps `main` as an untouched mirror of upstream `larp-more-better
 
 Test machine: RTX 2060 (5945 MiB VRAM, ~5.1 GiB DXGI budget, no ReBAR), 6c/12t CPU (`x86-64-v3`), 48 GB DDR4-3200, NVMe. Settings: `1664x936`, 30 FPS cap, XeSS FG 2x, DLSS `perf` (preset K), CAS `0.4`, `stream_budget = 4000`, `texture_detail = "max 1024 px"`.
 
-Values below come from gameplay intervals (`>= 1000 draws/frame`) parsed out of `logs/play.log.err`. The two sessions have different lengths (54.2 min vs 10.3 min), so treat these as an initial check rather than a matched benchmark.
+Values below come from gameplay intervals (`>= 1000 draws/frame`) parsed out of `logs/play.log.err`: a 54.2 min run on the previous custom build (650 intervals) and a 69.7 min run on the current build (836 intervals, 125.1 min total session).
 
-| Metric | Previous custom build (54.2 min) | Current build (10.3 min) |
+| Metric | Previous custom build (54.2 min) | Current build (69.7 min) |
 |---|---|---|
-| Base FPS (avg / med) | `24.05` / `25.2` | `28.71` / `29.3` (~58 with XeSS FG) |
-| 5% low (p05) / min | `10.7` / `8.1` | `25.0` / `20.9` |
-| Intervals `<25 FPS` / `<20 FPS` | `48.9%` / `17.5%` | `4.0%` / `0.0%` |
-| GPU wait (avg / p95) | `9.62 ms` / `46.90 ms` | `1.98 ms` / `8.10 ms` |
-| DXGI VRAM avg / over-budget | `101.1%` / `82.3%` (275/334) | `93.7%` / `16.7%` (18/108) |
+| Base FPS (avg / med) | `24.05` / `25.2` | `27.67` / `28.2` (~56 with XeSS FG) |
+| 5% low (p05) / 10% low (p10) | `10.7` / `14.9` | `23.9` / `24.6` |
+| Intervals `<25 FPS` / `<20 FPS` | `48.9%` / `17.5%` | `13.0%` / `0.6%` |
+| GPU wait (avg / p95) | `9.62 ms` / `46.90 ms` | `3.41 ms` / `8.10 ms` |
+| DXGI VRAM avg / max | `101.1%` / `114%` | `97.4%` / `109%` |
 | Errors | `0` | `0` |
 
 ## `lmb.toml` Overrides

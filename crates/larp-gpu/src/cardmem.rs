@@ -449,6 +449,16 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
     (l, Some(refreshed))
 }
 
+/// The figures of the latest look, or `None` while another thread holds it:
+/// that says nothing of the card, unlike `Some(None)` (none reported).
+pub(crate) fn figures_cached() -> Option<Option<Figures>> {
+    match LOOK.try_lock() {
+        Ok(l) => Some(l.figures),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().figures),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Side-effect-free VRAM figures snapshot for the background trimmer and
 /// synchronous OOM reclaim:
 /// - `fresh == false`: reads the latest cached `LOOK` figures via `try_lock()`
@@ -458,7 +468,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
 ///   `LOOK` or deferred-trim flags.
 pub(crate) fn figures_readonly(fresh: bool) -> Option<Figures> {
     if !fresh {
-        return LOOK.try_lock().ok().and_then(|l| l.figures);
+        return figures_cached().flatten();
     }
     video_memory().map(|[system, used, shared_budget, shared_used]| Figures {
         budget: effective_budget(system),

@@ -495,7 +495,15 @@ fn live_tick(at_once: bool, said: &mut Said) {
     if !on() {
         return;
     }
-    let figures = super::figures_readonly(at_once);
+    let figures = if at_once {
+        super::figures_readonly(true)
+    } else {
+        // A look held by another thread is no reading: taken for one with
+        // nothing in use, it dropped the tier to calm, and the next tick
+        // came back up to it as if the pressure were new.
+        let Some(figures) = super::figures_cached() else { return };
+        figures
+    };
     let kept = crate::mips::kept_bytes_approx();
     let emulated = emulated_dedicated();
     let load = figures.map(|f| Load {
@@ -646,6 +654,20 @@ pub(crate) fn summary_line() -> String {
         s.wakes,
         s.max_pass_us,
     )
+}
+
+#[cfg(test)]
+mod busy_look_tests {
+    use super::*;
+
+    #[test]
+    fn a_tick_with_the_look_held_leaves_the_state_as_it_was() {
+        let lock = || STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was = std::mem::replace(&mut *lock(), State { tier: Tier::Critical, ticks: 7, ..State::new() });
+        crate::cardmem::hold_look_for_test(|| live_tick(false, &mut Said::default()));
+        let now = std::mem::replace(&mut *lock(), was);
+        assert_eq!((now.tier, now.ticks), (Tier::Critical, 7));
+    }
 }
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ The repository keeps `main` as an untouched mirror of upstream `larp-more-better
 | `2a9e2f9` | `vodka 2d2073b` | Drop `directslab` `over_budget` refusal to prevent 64 KiB-aligned owned-slab VRAM fallback bloat |
 | `2d4353f` | `vodka 8f6d27d` (`#5061`) | Reject null queue handle in `XTaskQueueGetPort` before dereferencing `queue(handle)` |
 | `5f7b1bc` | `vodka 3c50204` (adapted) | Expose `LARP_KEPT_HOLES_CREDIT=0|1` override for `texheap` hole credit (default `0` on cards under 15 GiB) |
+| `f86a6a4` | `vodka 3f8b7d7` (`#4407`), `vodka 3bfdc0f` | Sync `ModAtmosphere` and `ModPrecipitation` intensity in Rain Fix and keep rainy skies on partial preset restore |
 
 ## RTX 2060 6 GB Log Comparison
 

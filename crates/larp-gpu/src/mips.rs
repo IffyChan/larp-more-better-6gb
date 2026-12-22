@@ -2709,6 +2709,20 @@ struct Stored {
 static KEPT_BYTES_APPROX: AtomicU64 = AtomicU64::new(0);
 const TRIMMED_RECENT_CAP: usize = 2048;
 
+/// Makes room in [`Store::trimmed_recent`]: the half trimmed longest ago is
+/// forgotten. One asked for since (0) is on its way back and counts as the
+/// newest.
+fn forget_older_half(recent: &mut HashMap<Name, u64>) {
+    let age = |at: u64| at.wrapping_sub(1);
+    let mut ages: Vec<u64> = recent.values().map(|&at| age(at)).collect();
+    let half = ages.len() / 2;
+    if half == 0 {
+        return;
+    }
+    let (_, &mut newest_gone, _) = ages.select_nth_unstable(half - 1);
+    recent.retain(|_, at| age(*at) > newest_gone);
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
@@ -3052,7 +3066,7 @@ impl Store {
             self.kept.remove(&since);
             if let Some(s) = self.take_named(frame, name) {
                 if self.trimmed_recent.len() >= TRIMMED_RECENT_CAP {
-                    self.trimmed_recent.clear();
+                    forget_older_half(&mut self.trimmed_recent);
                 }
                 self.trimmed_recent.insert(name, now);
                 if self.again.active() {
@@ -4092,6 +4106,38 @@ mod compaction_tests {
         assert!(store.enter(n(1), [0; 14], &re_hosted, None));
         assert!(store.by_name[&n(1)].back, "re-entered trimmed mip must carry back=true protection");
         drop(h_held);
+    }
+
+    /// Making room for one more trimmed texture keeps the latest ones, so
+    /// one asked for again soon is still known and protected.
+    #[test]
+    fn trimmed_textures_past_the_cap_forget_the_oldest_not_the_latest() {
+        let mut store = Store { again: crate::keptagain::Guard::forced(false), ..Store::default() };
+        let n = |path| Name { path, index: 0, first: 0 };
+        let most = TRIMMED_RECENT_CAP as u32;
+        for path in 0..most {
+            store.trimmed_recent.insert(n(path), 1 + u64::from(path));
+        }
+        // The oldest was asked for since: its read is on the way.
+        assert!(store.find(n(0), &[0; 14], 0).is_none());
+
+        drop(stored(&mut store, n(most), 7, 0, 4 << 20));
+        store.by_name.get_mut(&n(most)).unwrap().kept_moment = 0;
+        let mut offered = Vec::new();
+        store.trim_offer(0, 0, &mut offered);
+        assert_eq!(store.trim_let_go(&offered, 100, 1 + u64::from(most)).len(), 1);
+
+        assert_eq!(store.trimmed_recent.len(), TRIMMED_RECENT_CAP / 2 + 1);
+        for (path, known) in [(0, true), (1, false), (most / 2, false), (most / 2 + 1, true), (most - 1, true), (most, true)] {
+            assert_eq!(store.trimmed_recent.contains_key(&n(path)), known, "{path}");
+        }
+        assert!(store.enter(n(most - 1), [0; 14], &Hosted::for_test(7), None));
+        assert!(store.by_name[&n(most - 1)].back);
+
+        // All of one moment: still bounded.
+        let mut same = (0..most).map(|p| (n(p), 5)).collect();
+        forget_older_half(&mut same);
+        assert!(same.len() <= TRIMMED_RECENT_CAP / 2);
     }
 
     #[test]

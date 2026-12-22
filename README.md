@@ -1,6 +1,6 @@
 > [!NOTE]
-> **6 GB VRAM fork (`larp-more-better-6gb`):** Branch `rtx2060-6gb-v081` is a `Cache: NONE` build based on upstream [larp-more-better v0.8.1](https://github.com/larp-more-better/larp-more-better) (`main` stays a clean mirror for easy rebasing).
-> See **[README_6GB.md](README_6GB.md)** for the full patch stack, RTX 2060 6 GB telemetry, `lmb.toml` overrides, and build instructions.
+> This fork (`larp-more-better-6gb`) collects 6 GB VRAM and stability patches on top of upstream [larp-more-better v0.8.1](https://github.com/larp-more-better/larp-more-better) without changing shader caches.
+> See [README_6GB.md](README_6GB.md) for the patch list, RTX 2060 6 GB log numbers, `lmb.toml` overrides, and build steps. `main` stays an untouched mirror of upstream.
 
 # larp-more-better v0.8.1
 

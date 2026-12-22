@@ -75,10 +75,11 @@ fn slab_cap(card_budget: u64) -> u64 {
 }
 
 /// Budget and fragmentation gate for creating a fresh `4 MiB` `GPU_UPLOAD` slab.
-/// Refusing a new slab falls back to `ownedslab` / committed buffers tracked by `cardmem`.
-fn may_grow_slab(live_slice_bytes: u64, slab_bytes: u64, card_budget: u64, over_budget: bool) -> bool {
+/// Bounds total backing directly instead of refusing on DXGI target pressure:
+/// falling back to 64 KiB-aligned owned slabs wastes VRAM on 6-8 GB cards.
+fn may_grow_slab(live_slice_bytes: u64, slab_bytes: u64, card_budget: u64) -> bool {
     let next = slab_bytes.saturating_add(SLAB_SIZE);
-    if over_budget || next > slab_cap(card_budget) {
+    if next > slab_cap(card_budget) {
         return false;
     }
     next <= live_slice_bytes.saturating_mul(2).saturating_add(SLAB_GROWTH_SLACK)
@@ -622,11 +623,8 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64, first_l
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
-            let figures = crate::cardmem::figures_readonly(false);
-            let card_budget = figures.map_or(0, |f| f.budget);
-            let over_budget = crate::cardmem::look_state() == crate::cardmem::LookState::PastBudget
-                || figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
-            if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget, over_budget) {
+            let card_budget = crate::cardmem::figures_readonly(false).map_or(0, |f| f.budget);
+            if !may_grow_slab(STATS[3].load(Ordering::Relaxed), STATS[1].load(Ordering::Relaxed), card_budget) {
                 return None;
             }
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
@@ -840,24 +838,22 @@ mod tests {
     }
 
     #[test]
-    fn may_grow_slab_caps_total_vram_and_blocks_over_budget_growth() {
+    fn may_grow_slab_caps_total_vram_and_live_slack() {
         let gib = 1u64 << 30;
         assert_eq!(slab_cap(0), SLAB_CAP_MAX);
         assert_eq!(slab_cap(8 * gib), 256 << 20);
         assert_eq!(slab_cap(16 * gib), 256 << 20);
         assert_eq!(slab_cap(512 << 20), SLAB_CAP_MIN);
 
-        // Fresh pool under budget is allowed up to SLAB_GROWTH_SLACK.
-        assert!(may_grow_slab(0, 0, 12 * gib, false));
-        assert!(may_grow_slab(0, SLAB_GROWTH_SLACK - SLAB_SIZE, 12 * gib, false));
+        // Fresh pool is allowed up to SLAB_GROWTH_SLACK.
+        assert!(may_grow_slab(0, 0, 12 * gib));
+        assert!(may_grow_slab(0, SLAB_GROWTH_SLACK - SLAB_SIZE, 12 * gib));
         // Past 2 * live + slack is refused (prevents fragmentation/leak runaway).
-        assert!(!may_grow_slab(0, SLAB_GROWTH_SLACK, 12 * gib, false));
-        assert!(may_grow_slab(16 << 20, 60 << 20, 12 * gib, false));
-        assert!(!may_grow_slab(16 << 20, 64 << 20, 12 * gib, false));
-        // Over budget always refuses new 4 MiB slabs.
-        assert!(!may_grow_slab(64 << 20, 4 << 20, 12 * gib, true));
+        assert!(!may_grow_slab(0, SLAB_GROWTH_SLACK, 12 * gib));
+        assert!(may_grow_slab(16 << 20, 60 << 20, 12 * gib));
+        assert!(!may_grow_slab(16 << 20, 64 << 20, 12 * gib));
         // Hard cap stops growth even with huge live slice bytes.
-        assert!(!may_grow_slab(512 << 20, SLAB_CAP_MAX, 16 * gib, false));
+        assert!(!may_grow_slab(512 << 20, SLAB_CAP_MAX, 16 * gib));
     }
 
     #[test]

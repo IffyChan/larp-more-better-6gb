@@ -981,6 +981,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
                     .name("larp-mips-burst".into())
                     .spawn(move || {
                         crate::host::frame_thread();
+                        crate::host::lower_bg_helper_priority();
                         for batch in rx {
                             for h in batch {
                                 let _ = h.texture(crate::texevents::Maker::Drain);

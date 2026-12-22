@@ -744,6 +744,15 @@ fn mode_parser_covers_off_direct_and_background_gating() {
 }
 
 #[test]
+fn min_bytes_parser_clamps_and_defaults() {
+    assert_eq!(parse_min_bytes(None), 256 << 10);
+    assert_eq!(parse_min_bytes(Some(" 64 ")), 64 << 10);
+    assert_eq!(parse_min_bytes(Some("8")), 16 << 10);
+    assert_eq!(parse_min_bytes(Some("8192")), 4096 << 10);
+    assert_eq!(parse_min_bytes(Some("bad")), 256 << 10);
+}
+
+#[test]
 fn chunk_packed_mips_splits_multi_mip_batch_and_skips_oversized_single_mip() {
     let layout = Layout::new(&Desc {
         dimension: Dimension::Tex2d,

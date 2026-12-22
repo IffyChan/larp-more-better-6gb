@@ -14,6 +14,23 @@ use crate::host::{PooledUpload, transition};
 use crate::texevents::Hosted;
 
 const MIN_BYTES: u64 = 256 << 10;
+
+pub(crate) fn parse_min_bytes(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(MIN_BYTES, |kb| kb.clamp(16, 4096) << 10)
+}
+
+#[inline(never)]
+fn min_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let bytes = parse_min_bytes(std::env::var("LARP_GPU_UNTILE_MIN_KB").ok().as_deref());
+        if bytes != MIN_BYTES {
+            tracing::info!(min_kb = bytes >> 10, "streamed mip GPU untile threshold");
+        }
+        bytes
+    })
+}
 const GROUP_WIDTH: u32 = 64;
 const RING_ALIGN: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
 const DEFAULT_RING_BYTES: u64 = 64 << 20;
@@ -191,7 +208,7 @@ impl Mip {
         rows: u32,
         row_bytes: u64,
     ) -> Option<Self> {
-        if row_bytes.checked_mul(u64::from(rows))? < MIN_BYTES {
+        if row_bytes.checked_mul(u64::from(rows))? < min_bytes() {
             return None;
         }
         Self::plan(
@@ -1305,7 +1322,7 @@ fn chunk_packed_mips(mips: Vec<Mip>, cap: u64) -> Vec<PackedMips> {
     let mut builder = PackedMipsBuilder::default();
     let push_if_worthy = |chunks: &mut Vec<PackedMips>, packed: Option<PackedMips>| {
         if let Some(p) = packed
-            && p.mips.iter().map(Mip::texel_bytes).sum::<u64>() >= MIN_BYTES
+            && p.mips.iter().map(Mip::texel_bytes).sum::<u64>() >= min_bytes()
         {
             chunks.push(p);
         }
@@ -1396,7 +1413,7 @@ impl BgHandle {
 /// write in flight, or when no sub-batch fits in the persistent ring.
 #[inline(never)]
 pub(crate) fn submit_background(bytes: &[u8], mips: Vec<Mip>, into: &Arc<Hosted>) -> Option<Vec<u32>> {
-    if BG_DEAD.load(Relaxed) || !into.common_layout() || !mips.iter().any(|m| m.texel_bytes() >= MIN_BYTES) {
+    if BG_DEAD.load(Relaxed) || !into.common_layout() || !mips.iter().any(|m| m.texel_bytes() >= min_bytes()) {
         return None;
     }
     if !into.try_begin_bg_submit() {
@@ -1431,7 +1448,7 @@ pub(crate) fn submit_background(bytes: &[u8], mips: Vec<Mip>, into: &Arc<Hosted>
             // skipping `< MIN_BYTES` sub-mips to CPU detile without aborting larger mips after them.
             for single in chunk.mips {
                 let Some(one) = PackedMips::new(vec![single]) else { continue };
-                if one.mips.iter().map(Mip::texel_bytes).sum::<u64>() < MIN_BYTES {
+                if one.mips.iter().map(Mip::texel_bytes).sum::<u64>() < min_bytes() {
                     continue;
                 }
                 if let Some(ticket) = handle.submit_chunk(

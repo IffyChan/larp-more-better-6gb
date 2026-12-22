@@ -2592,6 +2592,33 @@ fn going_at(finished: u64, frame: u64, started: u64, at: u64) -> bool {
     finished < started || frame < at + GOING_FRAMES
 }
 
+/// `LARP_KEPT_HOLES_CREDIT=0|1`: overrides whether free holes in partly-used
+/// `texheap` blocks count toward `kept_deficit` (default: `large` card only).
+fn parse_credits_holes(large: bool, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => large,
+    }
+}
+
+fn credits_holes(large: bool) -> bool {
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_KEPT_HOLES_CREDIT").ok();
+        let val = match raw.as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+        if let Some(on) = val {
+            tracing::info!(on, "mips: LARP_KEPT_HOLES_CREDIT override active");
+        }
+        val
+    });
+    ov.unwrap_or(large)
+}
+
 fn free_block_bytes(
     large: bool, bytes: impl FnOnce() -> Option<[u64; 2]>, empty: impl FnOnce() -> u64,
 ) -> Option<u64> {
@@ -2624,6 +2651,15 @@ mod ledger_credit_tests {
         assert_eq!(free_block_bytes(false, heaps_and_taken, || 32 << 20), Some(32 << 20));
         assert_eq!(free_block_bytes(true, || None, || 32 << 20), None);
         assert_eq!(free_block_bytes(false, || None, || 32 << 20), Some(32 << 20));
+    }
+
+    #[test]
+    fn kept_holes_credit_honors_explicit_override_and_default() {
+        assert!(!parse_credits_holes(false, None));
+        assert!(parse_credits_holes(true, None));
+        assert!(parse_credits_holes(false, Some(" 1 ")));
+        assert!(!parse_credits_holes(true, Some("0")));
+        assert!(!parse_credits_holes(false, Some("auto")));
     }
 
     #[test]
@@ -2894,7 +2930,7 @@ impl Store {
             return;
         }
         let large = crate::heaps::large_card(dedicated);
-        let Some(free) = free_block_bytes(large, crate::texheap::bytes, crate::texheap::empty_bytes) else { return };
+        let Some(free) = free_block_bytes(credits_holes(large), crate::texheap::bytes, crate::texheap::empty_bytes) else { return };
         let short = kept_deficit(asked, self.going_bytes, free);
         let floor = kept_floor().min(self.limit);
         self.drop_for(frame, short, floor);

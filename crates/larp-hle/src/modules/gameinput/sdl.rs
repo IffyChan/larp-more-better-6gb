@@ -599,7 +599,7 @@ struct Thread<'a> {
     rumble_refused: bool,
 }
 
-fn period<T>(pads: &[Option<T>], native_slots: &[Option<u32>]) -> Duration {
+fn period<T, U>(pads: &[Option<T>], native_slots: &[Option<U>]) -> Duration {
     if pads.iter().any(Option::is_some) || native_slots.iter().any(Option::is_some) {
         TICK
     } else {

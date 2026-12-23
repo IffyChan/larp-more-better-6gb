@@ -1832,7 +1832,7 @@ fn upload_then_in<R>(
     made_cv: &std::sync::Condvar,
     make: impl FnOnce(Want) -> Option<Made>,
     len: u64,
-    may: impl Fn(&Queue) -> bool,
+    mut may: impl FnMut(&Queue) -> bool,
     then: impl FnOnce(&mut Queue, Cut) -> R,
 ) -> Option<R> {
     let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());

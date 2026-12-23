@@ -1854,7 +1854,13 @@ fn upload_then_in<R>(
     };
     drop(g);
     let _making = matches!(want, Want::Arena).then(|| ArenaMaking { queue, made: made_cv });
-    let made = make(want)?;
+    // After a failed arena creation, another caller may have installed usable
+    // space while we were unlocked; recheck `may` and existing space once
+    // before giving up (adapted from vodka f68af5a, #5377).
+    let made = make(want);
+    if made.is_none() && len > OWN_UPLOAD {
+        return None;
+    }
     let mut g = queue.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1862,7 +1868,7 @@ fn upload_then_in<R>(
         drop(made);
         return None;
     }
-    let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    let (cut, spare) = q.cut(len, made).ok()?;
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -7691,6 +7697,33 @@ mod upload_arena_owner_tests {
                 assert_eq!(asked.load(SeqCst), 1, "a released read makes no arena");
             }
         }
+    }
+
+    #[test]
+    fn failed_arena_creation_rechecks_may_without_retrying_allocation() {
+        let queue = Mutex::new(Some(Queue::default()));
+        let made = std::sync::Condvar::new();
+        let mut may_calls = 0usize;
+        let mut make_calls = 0usize;
+        let result = upload_then_in(
+            &queue,
+            &made,
+            |want| {
+                assert!(matches!(want, Want::Arena));
+                make_calls += 1;
+                None
+            },
+            4096,
+            |_| {
+                may_calls += 1;
+                true
+            },
+            |_, _| (),
+        );
+        assert!(result.is_none());
+        assert_eq!(make_calls, 1);
+        assert_eq!(may_calls, 2, "must recheck permission/space once after failed arena make");
+        assert!(!queue.lock().unwrap_or_else(|e| e.into_inner()).as_ref().expect("a queue").making);
     }
 }
 

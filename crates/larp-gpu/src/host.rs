@@ -25434,7 +25434,6 @@ impl Host {
         match made {
             Ok(b) => {
                 crate::hostmem::committed(pool, &heap, &b);
-                crate::residency::set_resource(&self.device, &b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", &b, size);
                 Some(b)
             }
@@ -25488,7 +25487,6 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -25536,7 +25534,8 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        // As Windows ranks a committed buffer for unordered access of this size.
+        crate::residency::set_heap(&self.device, &heap, crate::residency::TITLE_HEAP_COPY);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -25585,7 +25584,8 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        // As Windows ranks a committed buffer for unordered access of this size.
+        crate::residency::set_heap(&self.device, &heap, crate::residency::TITLE_HEAP_COPY);
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         let empty = D3D12_RANGE { Begin: 0, End: 0 };
         let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();

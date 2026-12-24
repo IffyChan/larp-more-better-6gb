@@ -413,6 +413,9 @@ fn make(capacity: u64) -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    // The card writes and reads these every frame, many with atomics. They are small, and
+    // slow for good once Windows moves them to PC memory: they go last, after the targets.
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Last);
     crate::host::name(&heap, || "GPU buffer copies".to_owned());
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,

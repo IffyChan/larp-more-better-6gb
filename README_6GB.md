@@ -21,6 +21,12 @@ The repository keeps `main` as an untouched mirror of upstream `larp-more-better
 | `2d4353f` | `vodka 8f6d27d` (`#5061`) | Reject null queue handle in `XTaskQueueGetPort` before dereferencing `queue(handle)` |
 | `5f7b1bc` | `vodka 3c50204` (adapted) | Expose `LARP_KEPT_HOLES_CREDIT=0|1` override for `texheap` hole credit (default `0` on cards under 15 GiB) |
 | `f86a6a4` | `vodka 3f8b7d7` (`#4407`), `vodka 3bfdc0f` | Sync `ModAtmosphere` and `ModPrecipitation` intensity in Rain Fix and keep rainy skies on partial preset restore |
+| `3ec7063`, `7a6e1be`, `3e10253` | `vodka 6c92d6c`, `vodka f68af5a` (`#5377`) | Poll SDL every 16 ms when no pad is open; recheck upload arena space after failed allocation |
+| `778e38e`, `ac4632a` | `LMB #623`, `LMB #751` | Keep DirectStorage archive reads and waiting streaming workers at normal priority |
+| `6a35021` | `LMB #740` | Reserve offered local VRAM floor (`LARP_CARD_RESERVE`) on 3–12 GB cards |
+| `d3ae281` | `Mothercore 9b385c7c` | Release card copy refs in `HostList::clear()` |
+| `b8eae88` | `Darner #1180` | Preserve Windows `HIGH + size` residency on RT/DS/UAV resources and rank heaps in 10 MB steps |
+| `00dee0a`, `82a902d` | `Darner RRB` (adapted) | Opt-in Reverse ReBAR (`LARP_RRB=1`): spill non-RT/DS/UAV textures, copies, and geometry to L0 RAM past `budget - margin` (`LARP_RRB_MARGIN_MB=0` triggers at 100% DXGI budget) |
 
 ## RTX 2060 6 GB Log Comparison
 
@@ -37,6 +43,20 @@ Values below come from gameplay intervals (`>= 1000 draws/frame`) parsed out of 
 | DXGI VRAM avg / max | `101.1%` / `114%` | `97.4%` / `109%` |
 | Errors | `0` | `0` |
 
+### Reverse ReBAR Cutscene Spill Check (`82a902d`)
+
+On 6 GB cards without Resizable BAR, cutscene spikes past `~105%` DXGI budget hit a sharp WDDM paging drop (`6–10 FPS`). Setting `LARP_RRB = "1"` with `LARP_RRB_MARGIN_MB = "0"` keeps normal gameplay (`<100%`) in local VRAM and spills overflow past `100%` into L0 RAM (11.9 min gameplay + cutscenes, 143 XeSS FG 5 s windows):
+
+| Metric | `line = target` (`00dee0a`, ~94%) | `line = budget` (`82a902d`, 100%) |
+|---|---|---|
+| Base FPS (avg / med) | `24.69` / `24.30` | `25.95` / `25.80` (`51.74` shown 2x) |
+| Min FPS | `21.9` (`43.7` shown) | `20.9` (`41.8` shown) |
+| Windows `>=28 FPS` / `>=25 FPS` | `5.6%` / `22.2%` | `25.2%` / `63.6%` |
+| Windows `<20 FPS` / `<10 FPS` | `0.0%` / `0.0%` | `0.0%` / `0.0%` |
+| Max frame gap | `194.4 ms` | `142.8 ms` |
+| Peak DXGI VRAM / `>=105%` samples | `96.0%` / `0` | `102.9%` / `0 of 215` |
+| Errors | `0` | `0` |
+
 ## `lmb.toml` Overrides
 
 ```toml
@@ -46,10 +66,11 @@ allow_custom_binary = true
 [overrides]
 LARP_BUDGET_FIT = "0"
 LARP_CPU_VARIANT = "x86-64-v3"
-LARP_RESIDENCY_PRIORITY = "1"
+LARP_KEPT_HOLES_CREDIT = "0"
+LARP_RESIDENCY_PRIORITY = "0"
+LARP_RRB = "1"
+LARP_RRB_MARGIN_MB = "0"
 LARP_TEXTURE_DETAIL = "1024"
-# Optional A/B test (Vodka v0.9.0 default): credit free holes in partly-used texheap blocks.
-# LARP_KEPT_HOLES_CREDIT = "1"
 ```
 
 ## Build (`x86-64-v3`)

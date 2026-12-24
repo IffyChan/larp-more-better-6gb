@@ -25416,6 +25416,36 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
+        if let Some((kind, rrb_heap)) = crate::rrb::buffer_heap(pool, size) {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: Preconditions: `self.device` is live, `rrb_heap` is a valid custom L0 heap
+            // descriptor, `desc` is a valid UAV buffer description, and `buffer` is a local out slot.
+            // Invariants: `CreateCommittedResource` writes only to `buffer` on success.
+            // Postconditions: on `Ok(())` with `Some(b)`, returns an owned L0 UAV buffer; on error
+            // falls back to local `DEFAULT` VRAM creation below.
+            let made_rrb = unsafe {
+                self.device.CreateCommittedResource(
+                    &rrb_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+            match (made_rrb, buffer) {
+                (Ok(()), Some(b)) => {
+                    crate::hostmem::committed(pool, &rrb_heap, &b);
+                    crate::rrb::made(kind, size);
+                    note_buffer("unordered access", &b, size);
+                    return Some(b);
+                }
+                (Err(e), _) => {
+                    crate::rrb::refused_by_device(kind, &e);
+                }
+                (Ok(()), None) => {}
+            }
+        }
         let made = crate::cardmem::commit::retry_d3d12_oom("card buffer", size, || {
             let mut buffer: Option<ID3D12Resource> = None;
             // SAFETY: plain creation of a device-local buffer.

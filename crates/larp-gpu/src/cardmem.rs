@@ -446,6 +446,7 @@ fn look_with(force: bool) -> (std::sync::MutexGuard<'static, Look>, Option<Refre
         _ => false,
     };
     l.placed = 0;
+    RRB_SINCE.store(0, Relaxed);
     l.looked += 1;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -1216,6 +1217,9 @@ fn fg_active() -> bool {
 /// frame's look is counted with the use: a load makes many copies between
 /// two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
+    if crate::rrb::on() && !rrb_room(bytes, true) {
+        return false;
+    }
     let (mut l, refreshed) = look();
     let res = match l.figures {
         None => true,
@@ -1233,6 +1237,43 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     drop(l);
     ask_deferred_trims(refreshed);
     res
+}
+
+/// Bytes let onto the card by [`rrb_room`] since the last look at the system.
+static RRB_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Reverse ReBAR (`crate::rrb`): whether `bytes` more on the card keep its
+/// use under the line (the target less `crate::rrb::margin`). What the
+/// streamed textures' heaps grew by and what was let on since the look are
+/// counted with the use; `count` adds `bytes` to the latter when it may.
+/// With no figures, it may.
+pub(crate) fn rrb_room(bytes: u64, count: bool) -> bool {
+    let (l, refreshed) = look();
+    let room = match l.figures {
+        None => true,
+        Some(f) => {
+            let grown = crate::texheap::bytes().map_or(0, |[h, _]| h.saturating_sub(l.heaps));
+            let line = f.target().saturating_sub(crate::rrb::margin(f.budget));
+            let room = f.used
+                .saturating_add(grown)
+                .saturating_add(RRB_SINCE.load(Relaxed))
+                .saturating_add(bytes)
+                <= line;
+            if room && count {
+                RRB_SINCE.fetch_add(bytes, Relaxed);
+            }
+            room
+        }
+    };
+    drop(l);
+    ask_deferred_trims(refreshed);
+    room
+}
+
+/// Reverse ReBAR's line in bytes, for logging; `None` with no figures.
+pub(crate) fn rrb_line() -> Option<u64> {
+    let f = figures()?;
+    Some(f.target().saturating_sub(crate::rrb::margin(f.budget)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

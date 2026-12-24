@@ -74,12 +74,16 @@ struct LarpLedger {
 static const int LEDGER_WITHIN = 1;
 static const int LEDGER_PAST = 2;
 static const int LEDGER_TRACKED = 4;
+static const int LEDGER_RRB = 8;
 static const UINT32 HOW_REFUSED = 32;
+static const UINT32 HOW_RRB = 64;
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[KINDS][TIERS] = {};
+    // Opt-in Reverse ReBAR L0 RAM pool (null when off or refused; excluded from `each_pool`).
+    D3D12MA::Pool* rrb_pool = nullptr;
     UINT64 block = 0;
     bool track = false;
     bool ramp = false;
@@ -207,12 +211,63 @@ extern "C" HRESULT larp_d3d12ma_create_ramped(ID3D12Device* device, IDXGIAdapter
     }
     if (FAILED(hr)) {
         each_pool(made, [](D3D12MA::Pool* pool, int) { pool->Release(); });
+        if (made->rrb_pool) made->rrb_pool->Release();
         if (made->allocator) made->allocator->Release();
         delete made;
         return hr;
     }
     *heaps = made;
     return S_OK;
+}
+
+// Probe whether the device accepts `props` for a non-RT/DS texture heap in L0 RAM and a placed texture in it.
+static bool ram_takes(ID3D12Device* device, const D3D12_HEAP_PROPERTIES& props) {
+    D3D12_HEAP_DESC hd = {};
+    hd.SizeInBytes = 64 << 10;
+    hd.Properties = props;
+    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+    ID3D12Heap* heap = nullptr;
+    if (FAILED(device->CreateHeap(&hd, IID_PPV_ARGS(&heap)))) return false;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = 64;
+    rd.Height = 64;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rd.SampleDesc.Count = 1;
+    ID3D12Resource* texture = nullptr;
+    const HRESULT hr = device->CreatePlacedResource(heap, 0, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&texture));
+    if (texture) texture->Release();
+    heap->Release();
+    return SUCCEEDED(hr);
+}
+
+// Enables the opt-in Reverse ReBAR L0 RAM texture pool on `heaps` with up to `ram_blocks` heaps of `heaps->block`.
+// Returns 1 (no CPU access), 2 (write-combine), or 0 (refused / off).
+extern "C" UINT32 larp_d3d12ma_enable_rrb(Heaps* heaps, ID3D12Device* device, UINT32 ram_blocks) {
+    if (!heaps || !device || ram_blocks == 0) return 0;
+    if (heaps->rrb_pool) return 1;
+    const D3D12_CPU_PAGE_PROPERTY ways[2] = {
+        D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+    };
+    for (int w = 0; w < 2; ++w) {
+        D3D12_HEAP_PROPERTIES props = {};
+        props.Type = D3D12_HEAP_TYPE_CUSTOM;
+        props.CPUPageProperty = ways[w];
+        props.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+        if (!ram_takes(device, props)) continue;
+        D3D12MA::POOL_DESC pool = {};
+        pool.HeapProperties = props;
+        pool.HeapFlags = holds(0) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        pool.BlockSize = heaps->block;
+        pool.MaxBlockCount = ram_blocks;
+        if (SUCCEEDED(heaps->allocator->CreatePool(&pool, &heaps->rrb_pool))) {
+            return static_cast<UINT32>(w + 1);
+        }
+    }
+    return 0;
 }
 
 extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, BOOL track,
@@ -364,7 +419,12 @@ static int growth_tier(Heaps* heaps, int kind, UINT64 size) {
 static HRESULT committed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                          const D3D12_RESOURCE_ALLOCATION_INFO* info, int target, D3D12_RESOURCE_STATES state,
                          const LarpLedger* ledger, ID3D12Resource** texture, UINT32* how) {
-    const int granted = ledger->reserve(ledger->ctx, info->SizeInBytes);
+    int granted = ledger->reserve(ledger->ctx, info->SizeInBytes);
+    if ((granted & LEDGER_RRB) != 0) {
+        // Oversized textures (> heaps->block) take a committed card allocation; re-query the
+        // card ledger (rrb_tried is now set) so LEDGER_RRB is never misread as HOW_REFUSED.
+        granted = ledger->reserve(ledger->ctx, info->SizeInBytes);
+    }
     if (!(granted & (LEDGER_WITHIN | LEDGER_PAST))) {
         *how = HOW_REFUSED;
         return E_OUTOFMEMORY;
@@ -403,7 +463,21 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         }
     }
     const int tier = growth_tier(heaps, pool, info->SizeInBytes);
-    const int granted = ledger->reserve(ledger->ctx, tier_block(heaps, tier));
+    int granted = ledger->reserve(ledger->ctx, tier_block(heaps, tier));
+    if ((granted & LEDGER_RRB) != 0) {
+        if (!target && !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && heaps->rrb_pool) {
+            D3D12MA::ALLOCATION_DESC ram = {};
+            ram.CustomPool = heaps->rrb_pool;
+            ram.Flags = texheap_fit();
+            if (SUCCEEDED(heaps->allocator->AllocateMemory(&ram, info, &piece))) {
+                if (SUCCEEDED(made_in(heaps, device, piece, -2, FULL, 0, desc, state, texture))) {
+                    *how = HOW_RRB;
+                    return S_OK;
+                }
+            }
+        }
+        granted = ledger->reserve(ledger->ctx, tier_block(heaps, tier));
+    }
     if (!(granted & (LEDGER_WITHIN | LEDGER_PAST))) {
         *how = HOW_REFUSED;
         return E_OUTOFMEMORY;

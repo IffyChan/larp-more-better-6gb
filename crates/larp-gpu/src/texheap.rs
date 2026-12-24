@@ -136,6 +136,7 @@ unsafe extern "C" {
         heaps: *mut *mut c_void,
     ) -> HRESULT;
     fn larp_d3d12ma_set_credit(heaps: *mut c_void, credit: extern "C" fn(u64));
+    fn larp_d3d12ma_enable_rrb(heaps: *mut c_void, device: *mut c_void, ram_blocks: u32) -> u32;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -235,18 +236,21 @@ struct LarpLedger {
 const LEDGER_WITHIN: i32 = 1;
 const LEDGER_PAST: i32 = 2;
 const LEDGER_TRACKED: i32 = 4;
+const LEDGER_RRB: i32 = 8;
 const HOW_REFUSED: u32 = 32;
+const HOW_RRB: u32 = 64;
 
 struct Growth {
     need: crate::cardmem::Need,
     held: Option<crate::cardmem::Reservation>,
     refused: bool,
     trim_wanted: bool,
+    rrb_tried: bool,
 }
 
 impl Growth {
     fn new(need: crate::cardmem::Need) -> Self {
-        Self { need, held: None, refused: false, trim_wanted: false }
+        Self { need, held: None, refused: false, trim_wanted: false, rrb_tried: false }
     }
 
     fn ledger(&mut self) -> LarpLedger {
@@ -276,6 +280,14 @@ fn should_trim_for_pressure(now_ms: u64, last_trim_ms: &AtomicU64, alias_drainin
 extern "C" fn growth_reserve(ctx: *mut c_void, bytes: u64) -> i32 {
     let growth = unsafe { &mut *ctx.cast::<Growth>() };
     growth.held = None;
+    if !growth.rrb_tried
+        && crate::rrb::on()
+        && !crate::cardmem::rrb_room(bytes, false)
+        && crate::rrb::has_ram_room(bytes)
+    {
+        growth.rrb_tried = true;
+        return LEDGER_RRB;
+    }
     let reserved = crate::cardmem::reserve(bytes, growth.need);
     if growth.need == crate::cardmem::Need::Required
         && reserved.as_ref().is_none_or(|held| held.past_target())
@@ -849,6 +861,26 @@ fn create_allocator(host: &crate::host::Host) -> windows::core::Result<Allocator
         let mut allocator = std::ptr::null_mut();
         larp_d3d12ma_create_ramped(host.device.as_raw(), adapter.as_raw(), block, track, ramp, &mut allocator).ok()?;
         larp_d3d12ma_set_credit(allocator, credit_released);
+        if crate::rrb::on() {
+            let ram_blocks = ((crate::rrb::pool_mb() << 20) / block).max(1).min(u64::from(u32::MAX)) as u32;
+            // SAFETY: Preconditions: `allocator` was just created by `larp_d3d12ma_create_ramped`
+            // and `host.device` is live for the process lifetime.
+            // Invariants: `larp_d3d12ma_enable_rrb` initializes `rrb_pool` once before publication.
+            // Postconditions: returns 1 (no CPU access), 2 (write-combine), or 0 (refused).
+            let way = larp_d3d12ma_enable_rrb(allocator, host.device.as_raw(), ram_blocks);
+            match way {
+                0 => tracing::warn!(
+                    "Reverse ReBAR: the device takes no texture heap in the PC's memory: streamed texture pool is off"
+                ),
+                w => tracing::info!(
+                    rrb = "on",
+                    most_mb = u64::from(ram_blocks) * (block >> 20),
+                    way = if w == 1 { "no CPU access" } else { "write-combined" },
+                    "Reverse ReBAR: streamed textures past its line go to the PC's memory, up to this much (LARP_RRB, LARP_RRB_MB)"
+                ),
+            }
+            crate::rrb::say_on();
+        }
         Allocator(allocator)
     };
     CHOSEN.store(block, Ordering::Relaxed);
@@ -943,10 +975,14 @@ pub(crate) fn texture(
         });
         return None;
     }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
+    if how & HOW_RRB != 0 {
+        crate::rrb::made(crate::rrb::Kind::Texture, bytes);
+    } else {
+        match how & 3 {
+            1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+            2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+            _ => {}
+        }
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 8 != 0 {

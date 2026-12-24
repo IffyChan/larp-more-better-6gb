@@ -3571,6 +3571,23 @@ fn host_texture(
     let pooled = std::cell::Cell::new(false);
     let placed_rt = std::cell::Cell::new(false);
     let in_pool = pool.map(|(place, _)| place);
+    // Reverse ReBAR (`crate::rrb`): non-RT/DS/UAV committed texture objects spill
+    // to host L0 RAM when the card is past its RRB line.
+    let rrb_bytes = if in_pool.is_none() && crate::rrb::on() {
+        // SAFETY: Preconditions: `host.device` is live and `plain` is a valid `D3D12_RESOURCE_DESC`.
+        // Invariants: `GetResourceAllocationInfo` is a read-only layout query with no side effects.
+        // Postconditions: returns the allocation size in bytes (or `u64::MAX` on invalid desc).
+        unsafe { host.device.GetResourceAllocationInfo(0, &[plain]) }.SizeInBytes
+    } else {
+        0
+    };
+    let rrb_heap_opt = if in_pool.is_none() && crate::rrb::on() && rrb_bytes != u64::MAX {
+        crate::rrb::texture_heap(desc1.Flags.0 as u32, rrb_bytes)
+    } else {
+        None
+    };
+    let used_rrb = std::cell::Cell::new(false);
+    let used_heap = std::cell::Cell::new(heap);
     // A committed read-only texture (no target, depth, or unordered flag) is
     // created not resident and handed to the paging queue (`crate::residency`,
     // `LARP_ASYNC_RESIDENT`), so creation never blocks the title thread on
@@ -3655,6 +3672,41 @@ fn host_texture(
             // Retry a rejected promoted placement without a synthetic clear
             // first, then make the original UAV on its own.
             return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        used_rrb.set(false);
+        used_heap.set(heap);
+        if let Some(rrb_heap) = rrb_heap_opt
+            && (desc1_use.Flags.0 as u32) & (TARGET | DEPTH | UNORDERED) == 0
+        {
+            let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3 (RRB)");
+            // SAFETY: Preconditions: `device` is live, `rrb_heap` is a valid custom L0 heap
+            // descriptor, `desc1_use` has valid host texture layout, and `texture` is a local out slot.
+            // Invariants: `CreateCommittedResource3` writes only to `texture` on success.
+            // Postconditions: on `Ok(())`, `texture` holds a committed L0 resource; on `Err`, we fall
+            // back to the normal card `DEFAULT` heap below.
+            let made_rrb = unsafe {
+                device.CreateCommittedResource3(
+                    &rrb_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc1_use,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_use.map(|v| std::ptr::from_ref(v).cast()),
+                    None::<&ID3D12ProtectedResourceSession>,
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+            match (made_rrb, texture.take()) {
+                (Ok(()), Some(t)) => {
+                    used_rrb.set(true);
+                    used_heap.set(rrb_heap);
+                    return Ok(Some(t));
+                }
+                (Err(err), _) => {
+                    crate::rrb::refused_by_device(crate::rrb::Kind::Texture, &err);
+                }
+                (Ok(()), None) => {}
+            }
         }
         if heap_flags.get() == D3D12_HEAP_FLAG_NONE
             && let Some(t) =
@@ -3758,6 +3810,7 @@ fn host_texture(
     // recreate resident, as before.
     if heap_flags.get() != D3D12_HEAP_FLAG_NONE
         && !pooled.get()
+        && !used_rrb.get()
         && let Ok(Some(t)) = &made
         && !crate::residency::enqueue(&host.device, t)
     {
@@ -3796,7 +3849,11 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() && !placed_rt.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if used_rrb.get() {
+                    crate::rrb::made(crate::rrb::Kind::Texture, rrb_bytes);
+                }
+                let actual_heap = used_heap.get();
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &actual_heap, &t);
             }
             name(&t, desc1_use.Flags.0 as u32, !casts.is_empty());
             crate::host::note_texture(what, &t);

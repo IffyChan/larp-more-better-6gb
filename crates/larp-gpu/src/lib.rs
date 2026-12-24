@@ -38,6 +38,7 @@ mod heaps;
 mod drivercache;
 mod ownedslab;
 mod ramtrim;
+mod rrb;
 mod bufahead;
 mod sparse;
 pub mod cardmem;

@@ -17581,6 +17581,14 @@ impl HostList {
         self.views_unbound();
         self.open_picks.store(false, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // The host copies the submission's card copies named. They were let go only at the
+        // list's next submission: a list given back waits in a stack (`crate::list` `IDLE`),
+        // in a quiet scene for minutes, and one copy placed in the title's alias pool holds
+        // the pool's whole heap (`crate::poolheap`), so after an upscaler change the old
+        // render targets' 1.4 GB stayed on the card beside the new ones.
+        self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.forget_root_data_writes();

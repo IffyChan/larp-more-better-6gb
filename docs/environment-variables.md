@@ -116,6 +116,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `ru`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_LOG` | `<filter>` (e.g. `larp_loader=trace,info`) | unset (`info` in release builds; `info,larp=debug` in diagnostics builds) | Tracing log filter for `play.log`; falls back to `RUST_LOG` when unset. In a release build the filter is capped at info level however it is set. |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` (clamped) | `min(logical processors, 4)`, or `6` with 16+ logical processors and at least 24 GiB RAM | DirectStorage decompression worker count. An explicit value overrides the automatic budget. |
+| `LARP_DSTORAGE_PRIORITY` | `normal`, `below` | `normal` with up to 12 logical processors, `below` with more | Thread priority of bulk DirectStorage reads and decompression. Streamed textures and reads of a high queue run at normal priority either way. |
 | `LARP_DSTORAGE_LOW_IO_PRIO` | `0`, `1` | `0` (off) | `1` reads the streamed archives at low disk priority, as v0.8.1 and earlier did by default. Windows then treats them as idle I/O: one read at a time, held back while any program reads or writes at normal priority. Native Windows with an SSD only. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` (clamped) | `32` (the title's requested size when unset) | DirectStorage staging buffer size in MiB for fast NVMe drives. |
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `1` | Prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. `0` turns it off. |
@@ -159,6 +160,7 @@ The bundled launchers clear unknown inherited `LARP_*` variables and keep allowl
 | `LARP_XMEM_LAZY_COMMIT` | `0`, `1` | `1` | Reserves section-backed memory and commits mapped views on demand. |
 | `LARP_DEEP_BARRIERS` | `0`, `1` | `1` | Narrows D3D12 Enhanced Barrier synchronization and access scopes. |
 | `LARP_RT_OWN_COMPACTION` | `0`, `1` | Auto by adapter | Enables compaction of owned ray-tracing acceleration structures. Auto enables it on NVIDIA and leaves it off on AMD. |
+| `LARP_CARD_RESERVE` | `0`, `1`, `<MiB>` | on for cards of 3 to 12 GB | Asks Windows once, before the first picture, to hold part of the card's memory for the game when programs compete for it (`IDXGIAdapter3::SetVideoMemoryReservation`). `1` asks on any card for all Windows offers, a number for at most that many MiB, `0` for none. It is a hint to Windows and raises no budget. |
 | `LARP_CARD_CLOCK` | `0`, `1` | `0` | Enables GPU queue busy-time sampling for performance reports and the overlay. |
 | `LARP_CORES` | `fast`, `free`, `title`, `spread`, `tiers` | `fast` | CPU placement policy. `tiers` opts into three-tier placement on hybrid CPUs. |
 | `LARP_FRAME_PACING` | `cap`, `smooth`, `static` | `cap` | `smooth` adapts the interval to recent frame times. `static` targets a fixed interval. `cap` uses the existing frame cap. |

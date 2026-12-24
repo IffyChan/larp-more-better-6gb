@@ -3,9 +3,10 @@
 //! budget target, keeping VRAM usage clear of the budget by a configurable margin.
 //! With room under the line, allocations remain in local VRAM as usual.
 //!
-//! **The line** is the card memory target (`crate::cardmem::Figures::target`)
+//! **The line** is the card memory budget (`crate::cardmem::Figures::budget`)
 //! minus [`margin`]: one tenth of the budget, at least 512 MiB
-//! (`LARP_RRB_MARGIN_MB` overrides it). [`crate::cardmem::rrb_room`] tests it.
+//! (`LARP_RRB_MARGIN_MB` overrides it; `0` places the line at 100% of the
+//! budget). [`crate::cardmem::rrb_room`] tests it.
 //!
 //! What spills to L0 RAM past the line:
 //! - streamed textures (`crate::texheap` RRB pool in `d3d12ma/shim.cpp`),
@@ -15,7 +16,8 @@
 //! - host copies of title memory (`crate::cardmem::may_place` and
 //!   `Host::uav_buffer` for `Pool::Copies`, [`buffer_heap`]);
 //! - streamed geometry buffers (`Host::uav_buffer` for `Pool::Geometry`), only
-//!   past the target itself (`crate::cardmem::may_grow`).
+//!   past both the target (`crate::cardmem::may_grow`) and the line
+//!   (`crate::cardmem::rrb_room`).
 //!
 //! What always stays on the card: render targets, depth-stencil buffers and
 //! twins, UAV textures written by shaders, ray tracing structures, binding and
@@ -71,7 +73,7 @@ fn parse_keep_mb(raw: Option<&str>) -> u64 {
         .clamp(512, 65536)
 }
 
-/// Margin under the card target held clear when Reverse ReBAR is on, for a
+/// Margin under the card budget held clear when Reverse ReBAR is on, for a
 /// budget of `budget` bytes: `LARP_RRB_MARGIN_MB` (`0..=65536` MiB), else
 /// `max(budget / 10, 512 MiB)`.
 pub(crate) fn margin(budget: u64) -> u64 {
@@ -166,7 +168,7 @@ fn heap_for(kind: Kind, bytes: u64) -> Option<D3D12_HEAP_PROPERTIES> {
         return None;
     }
     let card_room = match kind {
-        Kind::Geometry => crate::cardmem::may_grow(bytes),
+        Kind::Geometry => crate::cardmem::may_grow(bytes) || crate::cardmem::rrb_room(bytes, true),
         Kind::Texture | Kind::Copies => crate::cardmem::rrb_room(bytes, true),
     };
     if card_room {

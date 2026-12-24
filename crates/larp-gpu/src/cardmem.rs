@@ -1243,17 +1243,22 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 static RRB_SINCE: AtomicU64 = AtomicU64::new(0);
 
 /// Reverse ReBAR (`crate::rrb`): whether `bytes` more on the card keep its
-/// use under the line (the target less `crate::rrb::margin`). What the
+/// use under the line (the budget less `crate::rrb::margin`). What the
 /// streamed textures' heaps grew by and what was let on since the look are
 /// counted with the use; `count` adds `bytes` to the latter when it may.
 /// With no figures, it may.
+#[inline]
+const fn rrb_line_for(budget: u64, margin: u64) -> u64 {
+    budget.saturating_sub(margin)
+}
+
 pub(crate) fn rrb_room(bytes: u64, count: bool) -> bool {
     let (l, refreshed) = look();
     let room = match l.figures {
         None => true,
         Some(f) => {
             let grown = crate::texheap::bytes().map_or(0, |[h, _]| h.saturating_sub(l.heaps));
-            let line = f.target().saturating_sub(crate::rrb::margin(f.budget));
+            let line = rrb_line_for(f.budget, crate::rrb::margin(f.budget));
             let room = f.used
                 .saturating_add(grown)
                 .saturating_add(RRB_SINCE.load(Relaxed))
@@ -1273,7 +1278,7 @@ pub(crate) fn rrb_room(bytes: u64, count: bool) -> bool {
 /// Reverse ReBAR's line in bytes, for logging; `None` with no figures.
 pub(crate) fn rrb_line() -> Option<u64> {
     let f = figures()?;
-    Some(f.target().saturating_sub(crate::rrb::margin(f.budget)))
+    Some(rrb_line_for(f.budget, crate::rrb::margin(f.budget)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3181,5 +3186,23 @@ mod texture_max_tests {
         assert_eq!(auto_texture_max(Some(11 * GIB)), 0);
         assert_eq!(auto_texture_max(Some(0)), 0);
         assert_eq!(auto_texture_max(None), 0);
+    }
+
+    #[test]
+    fn rrb_line_anchors_to_budget_not_target() {
+        const MIB: u64 = 1 << 20;
+        let f = super::Figures {
+            budget: 5177 * MIB,
+            system: 5177 * MIB,
+            used: 4900 * MIB,
+            non_local: [0, 0],
+        };
+        // Margin 0 reaches full DXGI budget (strictly above f.target()).
+        assert_eq!(super::rrb_line_for(f.budget, 0), 5177 * MIB);
+        assert!(super::rrb_line_for(f.budget, 0) > f.target());
+        // Positive margin subtracts from budget and saturates cleanly at 0.
+        assert_eq!(super::rrb_line_for(f.budget, 512 * MIB), 4665 * MIB);
+        assert_eq!(super::rrb_line_for(f.budget, 8192 * MIB), 0);
+        assert_eq!(super::rrb_line_for(0, 512 * MIB), 0);
     }
 }

@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod commit;
+pub(crate) mod reserve;
 pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
@@ -137,6 +138,16 @@ pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+    }
+}
+
+/// The launch's own budget in bytes, by share of the card or by size, the
+/// lower of the two; 0 where neither is asked.
+pub(crate) fn asked_budget() -> u64 {
+    match (percent_cap(), ASKED.load(Relaxed)) {
+        (0, a) => a,
+        (p, 0) => p,
+        (p, a) => p.min(a),
     }
 }
 
@@ -286,11 +297,7 @@ fn look() -> (std::sync::MutexGuard<'static, Look>, Option<RefreshedLook>) {
 /// classifications and the account's over-budget line judge by it, so
 /// only planning moves.
 pub(crate) fn effective_budget(system: u64) -> u64 {
-    let asked = match (percent_cap(), ASKED.load(Relaxed)) {
-        (0, a) => a,
-        (p, 0) => p,
-        (p, a) => p.min(a),
-    };
+    let asked = asked_budget();
     let planning = capped_budget(fitted_budget(system), asked_ceiling(asked, system));
     let dedicated = card_dedicated();
     let effective = clamp_to_physical(planning, system, dedicated);

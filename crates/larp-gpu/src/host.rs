@@ -24330,6 +24330,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        self.reserve_video_memory();
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -24839,8 +24840,8 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it. We reserved nothing
+        // then and make the swap chain once, at the start.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -25006,7 +25007,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved ([`Self::reserve_video_memory`]).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -25024,6 +25025,26 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Names the part of the card's memory the game cannot do without, once
+    /// ([`crate::cardmem::reserve`]).
+    fn reserve_video_memory(&self) {
+        use crate::cardmem::reserve;
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| {
+            let Some(adapter) = self.adapter.as_ref() else { return };
+            let [Some([_, _, offered, _]), _] = self.video_memory_segments() else { return };
+            let ask = reserve::parse(std::env::var_os("LARP_CARD_RESERVE").as_deref());
+            let bytes = reserve::amount(ask, self.adapter_memory(), offered, crate::cardmem::asked_budget());
+            reserve::ask_for(bytes, |b| {
+                // SAFETY:
+                // Preconditions: `adapter` is a live `IDXGIAdapter3` owned by `self`.
+                // Invariants: `b` is bounded by `offered` and `asked_budget()`; call reads no Rust buffer.
+                // Postconditions: DXGI records a reservation hint or returns an `HRESULT` error.
+                unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, b) }
+            });
+        });
     }
 
     /// Read each DXGI segment independently so an unavailable segment can be shown as such.

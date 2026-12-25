@@ -28,6 +28,7 @@ The repository keeps `main` as an untouched mirror of upstream `larp-more-better
 | `b8eae88` | `Darner #1180` | Preserve Windows `HIGH + size` residency on RT/DS/UAV resources and rank heaps in 10 MB steps |
 | `00dee0a`, `82a902d` | `Darner RRB` (adapted) | Opt-in Reverse ReBAR (`LARP_RRB=1`): spill non-RT/DS/UAV textures, copies, and geometry to L0 RAM past `budget - margin` (`LARP_RRB_MARGIN_MB=0` triggers at 100% DXGI budget) |
 | `59a13bf`, `e56fd17` | `LMB #823` (adapted) | Fix long-session `HostHeap::kept` / `STALE_STRUCTURE_SLOTS` / upload-pool / Bink staging / `HostList` leaks; throttle per-slot descriptor sweep to `<= 4 Hz`, zero-alloc requeue, keep LIFO allocators (`256/48`) |
+| `61595ca` | fork | Unconditionally protect `placedrt` heaps (`HIGH+size`), set `HIGH` on D3D12MA RT/DS `pools[1]` and `LOW` on `rrb_pool` / `copyslab` L0 heaps, enable `Mode::Auto` residency on `<10 GiB` cards |
 
 ## RTX 2060 6 GB Log Comparison
 
@@ -73,6 +74,19 @@ On 6 GB cards without Resizable BAR, cutscene spikes past `~105%` DXGI budget hi
 | `128M` heap churn | `119.1 / min` | `81.8 / min` (`-31%`) |
 | Errors | `0` | `0` |
 
+### WDDM Residency Prevention Check (`61595ca`)
+
+3h 53m session (`146.2 min` active gameplay, `1755` windows, `LARP_RESIDENCY_PRIORITY = "1"`, `LARP_RRB = "1"`, `LARP_RRB_MARGIN_MB = "64"`):
+
+| Metric | `e56fd17` (`RESIDENCY=0`, 37.5 min) | `61595ca` (`RESIDENCY=1`, 146.2 min) |
+|---|---|---|
+| Sticky `60 ms` / `8 FPS` stalls | Yes (`64.4 ms GPU`, `7.8 FPS`) | **`0` in 4 hours** |
+| Base FPS (avg / med) | `26.10` / `27.15` | `26.64` / `27.50` |
+| 5% low (p05) / frame `p95` | `18.30` / `54.60 ms` | `20.80` / `48.00 ms` |
+| Hitches `>100 ms` (per min) | `10.9 / min` | `0.4 / min` (`-27×`) |
+| Peak DXGI VRAM / `>=105%` samples | `103.2%` / `0` (stalled at `100.4%`) | `109.4%` / `265` (no sticky stall) |
+| Errors | `0` | `0` |
+
 ## `lmb.toml` Overrides
 
 ```toml
@@ -83,9 +97,9 @@ allow_custom_binary = true
 LARP_BUDGET_FIT = "0"
 LARP_CPU_VARIANT = "x86-64-v3"
 LARP_KEPT_HOLES_CREDIT = "0"
-LARP_RESIDENCY_PRIORITY = "0"
+LARP_RESIDENCY_PRIORITY = "1"
 LARP_RRB = "1"
-LARP_RRB_MARGIN_MB = "0"
+LARP_RRB_MARGIN_MB = "64"
 LARP_TEXTURE_DETAIL = "1024"
 ```
 

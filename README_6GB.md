@@ -27,6 +27,7 @@ The repository keeps `main` as an untouched mirror of upstream `larp-more-better
 | `d3ae281` | `Mothercore 9b385c7c` | Release card copy refs in `HostList::clear()` |
 | `b8eae88` | `Darner #1180` | Preserve Windows `HIGH + size` residency on RT/DS/UAV resources and rank heaps in 10 MB steps |
 | `00dee0a`, `82a902d` | `Darner RRB` (adapted) | Opt-in Reverse ReBAR (`LARP_RRB=1`): spill non-RT/DS/UAV textures, copies, and geometry to L0 RAM past `budget - margin` (`LARP_RRB_MARGIN_MB=0` triggers at 100% DXGI budget) |
+| `59a13bf`, `e56fd17` | `LMB #823` (adapted) | Fix long-session `HostHeap::kept` / `STALE_STRUCTURE_SLOTS` / upload-pool / Bink staging / `HostList` leaks; throttle per-slot descriptor sweep to `<= 4 Hz`, zero-alloc requeue, keep LIFO allocators (`256/48`) |
 
 ## RTX 2060 6 GB Log Comparison
 
@@ -55,6 +56,21 @@ On 6 GB cards without Resizable BAR, cutscene spikes past `~105%` DXGI budget hi
 | Windows `<20 FPS` / `<10 FPS` | `0.0%` / `0.0%` | `0.0%` / `0.0%` |
 | Max frame gap | `194.4 ms` | `142.8 ms` |
 | Peak DXGI VRAM / `>=105%` samples | `96.0%` / `0` | `102.9%` / `0 of 215` |
+| Errors | `0` | `0` |
+
+### Long-Session Leak Fix Check (`e56fd17`)
+
+24.9 min active gameplay (`31 min` session, 299 windows, `LARP_RRB = "1"`, `LARP_RRB_MARGIN_MB = "0"`):
+
+| Metric | `v0.8.1-6gb.2` (40.3 min) | `e56fd17` (24.9 min) |
+|---|---|---|
+| Base FPS (avg / med) | `27.41` / `27.90` | `27.78` / `28.10` (`55.56` shown 2x) |
+| 5% low (p05) / frame `p95` | `—` / `45.30 ms` | `23.50` / `42.50 ms` |
+| Hitches `>50 ms` / `>100 ms` (per min) | — | `3.9` / `0.0` (worst `77.0 ms`) |
+| Peak DXGI VRAM / `>=100%` samples | `100.6–102.9%` / `>0` | `98.6%` / `0 of 1108` |
+| `LARP_RRB` spill to L0 RAM | `~1.25 GiB` (`16384` objects) | `16 MiB` (`256` objects) |
+| Shared RAM (`nonloc`) growth | `1214 → 1643 MiB` (`+429 MiB`) | `1245.3 → 1245.2 MiB` (flat min 15→31) |
+| `128M` heap churn | `119.1 / min` | `81.8 / min` (`-31%`) |
 | Errors | `0` | `0` |
 
 ## `lmb.toml` Overrides

@@ -114,9 +114,9 @@ pub(crate) struct HostHeap {
     /// Reverse index from `VIEWS` table entry index (`key as u32`) to the
     /// shader-visible `(slot_index, key)` pairs written from that entry (#2640).
     by_table_entry: Mutex<crate::host::FastMap<u32, Vec<(u32, u64)>>>,
-    /// Deduplicated `(slot_index, expected_key)` pairs waiting for their
-    /// readers or texture linger to finish.
-    deferred_ended: Mutex<Vec<(u32, u64)>>,
+    /// Deduplicated `(slot_index, expected_key, retire_after)` entries waiting
+    /// for their captured submission retirement stamp or texture linger to finish.
+    deferred_ended: Mutex<Vec<(u32, u64, u64)>>,
     /// Last end log entry examined for this heap. Busy heaps retain their
     /// cursor without copying or rechecking any candidates.
     ended_through: std::sync::atomic::AtomicU64,
@@ -201,9 +201,33 @@ pub(crate) fn stamp_view_heap_readers(runs: &[&crate::host::HostList], queue: us
     }
 }
 
-fn ended_slot_readers_finished(current: u64, expected: u64, readers: [u64; 2], finished: u64) -> Option<bool> {
-    (current == expected).then(|| readers.into_iter().all(|stamp| stamp <= finished))
+/// Computes the submission retirement stamp a newly-ended/stale slot must wait
+/// for before being unmade. When the GPU is already idle (`started <= finished`
+/// and all recorded readers finished), returns `max_reader` (`<= finished`) so
+/// it can be swept immediately; while submissions are in flight, captures
+/// `max_reader.max(started) + 1` to cover both in-flight work and the
+/// submission currently being assembled (`STARTED.fetch_add(1)` runs right
+/// after the sweep). Because this stamp is frozen per entry, newer submissions
+/// binding the bindless heap cannot starve retirement.
+fn stale_retire_stamp(readers: [u64; 2], started: u64, finished: u64) -> u64 {
+    let max_reader = readers[0].max(readers[1]);
+    if max_reader == 0 {
+        0
+    } else if started <= finished && max_reader <= finished {
+        max_reader
+    } else {
+        max_reader.max(started).saturating_add(1)
+    }
 }
+
+fn ended_slot_ready(current: u64, expected: u64, retire_after: u64, finished: u64) -> Option<bool> {
+    (current == expected).then(|| retire_after <= finished)
+}
+
+/// Per-candidate frozen retirement stamps for stale RT structure slots so
+/// continuous bindless heap reads cannot livelock `sweep_stale_structure_slots`.
+static STALE_STRUCTURE_RETIRE: std::sync::LazyLock<Mutex<crate::host::FastMap<(u64, u64, u64, u64), u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(crate::host::FastMap::default()));
 
 /// A title release can end a view after the maker looked it up but before
 /// the reverse index contains the slot. A second stream wakes the sweep
@@ -218,6 +242,8 @@ pub(crate) fn late_ended_publications() -> u64 {
 /// record can go away without another write reaching the host descriptor.
 pub(crate) fn sweep_stale_structure_slots(candidates: &[(u64, u64, u64, u64)]) {
     if candidates.is_empty() {
+        let mut tracked = STALE_STRUCTURE_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        tracked.clear();
         return;
     }
     let (started, finished) = crate::host::submissions();
@@ -225,25 +251,37 @@ pub(crate) fn sweep_stale_structure_slots(candidates: &[(u64, u64, u64, u64)]) {
     if !per_slot && started > finished {
         return;
     }
+    {
+        let live: crate::host::FastSet<(u64, u64, u64, u64)> = candidates.iter().copied().collect();
+        let mut tracked = STALE_STRUCTURE_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+        tracked.retain(|k, _| live.contains(k));
+    }
     let retired = {
         let heaps = super::SHADER_HEAPS.read();
-        candidates.iter().filter_map(|&(heap_id, handle, title, token)| {
+        candidates.iter().filter_map(|&key @ (heap_id, handle, title, token)| {
             let (_, _, heap) = heaps.iter().find(|&&(lo, hi, _)| (lo..hi).contains(&handle))?;
             let index = heap.index(handle)?;
             let host = heap.host.get()?.as_ref()?;
-            if host.paging_id != heap_id || index >= host.count
-                || host.last_readers().into_iter().any(|stamp| stamp > finished)
-            {
+            if host.paging_id != heap_id || index >= host.count {
                 return None;
             }
             let _stripe = host.made_locks[host.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
             let [tag, entry, generation] = super::read_record::<3>(handle);
             if tag == VIEW_TAG && view_at(entry, generation).as_ref().and_then(super::structure_address).is_some() {
+                STALE_STRUCTURE_RETIRE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
                 return None;
             }
             if !crate::texevents::linger_over(handle) {
                 return None;
             }
+            let retire_after = {
+                let mut tracked = STALE_STRUCTURE_RETIRE.lock().unwrap_or_else(|e| e.into_inner());
+                *tracked.entry(key).or_insert_with(|| stale_retire_stamp(host.last_readers(), started, finished))
+            };
+            if retire_after > finished {
+                return None;
+            }
+            STALE_STRUCTURE_RETIRE.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
             let shown = crate::rt::take_stale_shown(heap_id, handle, title, token)?;
             let displaced = if host.is_structure_slot(index) {
                 host.unmake_displaced(index)
@@ -254,7 +292,8 @@ pub(crate) fn sweep_stale_structure_slots(candidates: &[(u64, u64, u64, u64)]) {
         }).collect::<Vec<_>>()
     };
     for old in retired {
-        crate::host::reap_now(0, old);
+        // Retire through the host fence queue for double GPU-lifetime safety.
+        crate::host::retire(old);
     }
 }
 
@@ -2064,19 +2103,21 @@ impl HostHeap {
     }
 
     fn process_ended_candidates(
-        deferred_queue: &Mutex<Vec<(u32, u64)>>,
+        deferred_queue: &Mutex<Vec<(u32, u64, u64)>>,
         newly_ended: Vec<(u32, u64)>,
-        mut try_unmake: impl FnMut(u32, u64) -> Option<bool>,
+        new_retire_after: u64,
+        mut try_unmake: impl FnMut(u32, u64, u64) -> Option<bool>,
     ) -> (usize, bool) {
         let mut candidates = {
             let mut q = deferred_queue.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *q)
         };
         if !newly_ended.is_empty() {
-            let mut seen: crate::host::FastSet<(u32, u64)> = candidates.iter().copied().collect();
-            for pair in newly_ended {
-                if seen.insert(pair) {
-                    candidates.push(pair);
+            let mut seen: crate::host::FastSet<(u32, u64)> =
+                candidates.iter().map(|&(idx, key, _)| (idx, key)).collect();
+            for (idx, key) in newly_ended {
+                if seen.insert((idx, key)) {
+                    candidates.push((idx, key, new_retire_after));
                 }
             }
         }
@@ -2085,20 +2126,21 @@ impl HostHeap {
         }
         let mut count = 0;
         let mut still_deferred = Vec::new();
-        for (index, expected_key) in candidates {
-            match try_unmake(index, expected_key) {
+        for (index, expected_key, retire_after) in candidates {
+            match try_unmake(index, expected_key, retire_after) {
                 Some(true) => count += 1,
-                Some(false) => still_deferred.push((index, expected_key)),
+                Some(false) => still_deferred.push((index, expected_key, retire_after)),
                 None => {}
             }
         }
         let has_deferred = !still_deferred.is_empty();
         if has_deferred {
             let mut q = deferred_queue.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen: crate::host::FastSet<(u32, u64)> = q.iter().copied().collect();
-            for pair in still_deferred {
-                if seen.insert(pair) {
-                    q.push(pair);
+            let mut seen: crate::host::FastSet<(u32, u64)> =
+                q.iter().map(|&(idx, key, _)| (idx, key)).collect();
+            for entry @ (idx, key, _) in still_deferred {
+                if seen.insert((idx, key)) {
+                    q.push(entry);
                 }
             }
         }
@@ -2109,42 +2151,43 @@ impl HostHeap {
         if self.sampler {
             return (0, false);
         }
-        let finished = crate::host::finished();
+        let (started, finished) = crate::host::submissions();
         if crate::host::per_slot_view_sweep() {
-            self.sweep_ended_heap(base, step, finished, super::ended_count(), super::ended_in)
+            self.sweep_ended_heap(base, step, started, finished, super::ended_count(), super::ended_in)
         } else {
-            self.sweep_ended_slots(base, step, ended_entries, finished)
+            self.sweep_ended_slots(base, step, ended_entries, started, finished)
         }
     }
 
-    /// Run under the submission lock. On overflow `ended_in` returns None
-    /// and only this heap falls back to a scan of its reverse index.
+    /// Run under the submission lock. Captures a frozen per-entry retirement
+    /// stamp for newly ended slots and immediately sweeps any deferred slot
+    /// whose frozen stamp has finished, even while newer submissions keep
+    /// binding this shader-visible heap.
     fn sweep_ended_heap(
-        &self, base: u64, step: u64, finished: u64, ended_now: u64,
+        &self, base: u64, step: u64, started: u64, finished: u64, ended_now: u64,
         ended_in: impl FnOnce(u64, u64) -> Option<Vec<u32>>,
     ) -> (usize, bool) {
         use std::sync::atomic::Ordering::Relaxed;
         let after = self.ended_through.load(Relaxed);
-        if self.last_readers().into_iter().any(|stamp| stamp > finished) {
-            let needs_sweep = after < ended_now
-                || !self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-            return (0, needs_sweep);
-        }
-        let entries = ended_in(after, ended_now);
-        let result = self.sweep_ended_slots(base, step, entries.as_deref(), finished);
+        let entries = if after < ended_now {
+            ended_in(after, ended_now)
+        } else {
+            Some(Vec::new())
+        };
+        let result = self.sweep_ended_slots(base, step, entries.as_deref(), started, finished);
         self.ended_through.store(ended_now, Relaxed);
         result
     }
 
-    fn sweep_ended_slots(&self, base: u64, step: u64, ended_entries: Option<&[u32]>, finished: u64) -> (usize, bool) {
+    fn sweep_ended_slots(
+        &self, base: u64, step: u64, ended_entries: Option<&[u32]>, started: u64, finished: u64,
+    ) -> (usize, bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        // The submission lock keeps these stamps fixed until all candidate
-        // checks and writes finish. FINISHED covers both queues.
-        let readers = self.last_readers();
+        let new_retire_after = stale_retire_stamp(self.last_readers(), started, finished);
         let newly_ended = Self::take_ended_candidates(&self.by_table_entry, ended_entries, super::filter_ended_entries);
-        Self::process_ended_candidates(&self.deferred_ended, newly_ended, |index, expected_key| {
+        Self::process_ended_candidates(&self.deferred_ended, newly_ended, new_retire_after, |index, expected_key, retire_after| {
             let slot = self.made.get(index as usize)?;
-            if !ended_slot_readers_finished(slot.load(Relaxed), expected_key, readers, finished)? {
+            if !ended_slot_ready(slot.load(Relaxed), expected_key, retire_after, finished)? {
                 return Some(false);
             }
             let handle = base + u64::from(index) * step;
@@ -2164,10 +2207,13 @@ impl HostHeap {
             crate::texevents::not_shown(handle);
             crate::texevents::nulled();
             drop(_stripe);
-            // The slot's last readers finished. Newer flights using other
-            // heaps should not prolong either hold.
-            if displaced.is_some() || shown.is_some() {
-                crate::host::reap_now(0, (displaced, shown));
+            // Double safety: retire displaced COM refs through the host fence
+            // queue even after `retire_after <= finished`.
+            if let Some(old) = displaced {
+                crate::host::retire_release(0, old);
+            }
+            if let Some(old) = shown {
+                crate::host::retire(old);
             }
             Some(true)
         })
@@ -3601,7 +3647,12 @@ impl HostHeap {
                 && before != super::ended_count()
                 && view_at(i, generation).is_none()
             {
-                self.deferred_ended.lock().unwrap_or_else(|e| e.into_inner()).push((index, final_made));
+                let (started, finished) = crate::host::submissions();
+                let retire_after = stale_retire_stamp(self.last_readers(), started, finished);
+                self.deferred_ended
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((index, final_made, retire_after));
                 LATE_ENDED_PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             drop(_made_guard);
@@ -6858,11 +6909,34 @@ mod tests {
     }
 
     #[test]
-    fn ended_slot_requires_matching_generation_and_both_readers() {
-        assert_eq!(ended_slot_readers_finished(23, 22, [1, 2], 100), None);
-        assert_eq!(ended_slot_readers_finished(22, 22, [4, 2], 3), Some(false));
-        assert_eq!(ended_slot_readers_finished(22, 22, [2, 4], 3), Some(false));
-        assert_eq!(ended_slot_readers_finished(22, 22, [2, 4], 4), Some(true));
+    fn ended_slot_requires_matching_generation_and_frozen_retire_stamp() {
+        assert_eq!(ended_slot_ready(23, 22, 1, 100), None);
+        assert_eq!(ended_slot_ready(22, 22, 4, 3), Some(false));
+        assert_eq!(ended_slot_ready(22, 22, 4, 4), Some(true));
+        // Idle GPU sweeps immediately; active flights wait for max(readers, started) + 1.
+        assert_eq!(stale_retire_stamp([0, 0], 10, 5), 0);
+        assert_eq!(stale_retire_stamp([4, 2], 4, 4), 4);
+        assert_eq!(stale_retire_stamp([4, 2], 6, 3), 7);
+        assert_eq!(stale_retire_stamp([8, 2], 6, 3), 9);
+
+        // Per-entry retirement stamps survive newer submissions advancing readers:
+        // once `finished >= entry.retire_after`, the entry is reclaimed even while
+        // `new_retire_after` (representing newer bindless flights) is far ahead.
+        let deferred = Mutex::new(Vec::new());
+        let (n1, more1) = HostHeap::process_ended_candidates(&deferred, vec![(0, 101)], 10, |_, _, r| {
+            ended_slot_ready(101, 101, r, 6)
+        });
+        assert_eq!((n1, more1), (0, true));
+        // Newer submissions advance `new_retire_after` to 20, while `finished` reaches 10.
+        let (n2, more2) = HostHeap::process_ended_candidates(&deferred, vec![(1, 202)], 20, |_, key, r| {
+            ended_slot_ready(key, key, r, 10)
+        });
+        assert_eq!((n2, more2), (1, true));
+        // Slot 0 retired at 10; slot 1 remains deferred at 20 until finished >= 20.
+        let (n3, more3) = HostHeap::process_ended_candidates(&deferred, vec![], 30, |_, key, r| {
+            ended_slot_ready(key, key, r, 20)
+        });
+        assert_eq!((n3, more3), (1, false));
     }
 
     #[test]
@@ -6904,22 +6978,24 @@ mod tests {
         old.stamp_readers(&[&second], GRAPHICS, 4);
         new.stamp_readers(&[&second], GRAPHICS, 4);
         old.ended_through.store(5, Relaxed);
-        assert_eq!(old.sweep_ended_heap(base, 32, 2, 6, |_, _| panic!("busy heap scanned its history")), (0, true));
-        assert_eq!(old.ended_through.load(Relaxed), 5);
+        // With active flights (started=4, finished=2), ended entries are queued with
+        // frozen retire_after = max(readers=[2,3], started=4) + 1 = 5.
+        assert_eq!(old.sweep_ended_heap(base, 32, 4, 2, 6, |after, upto| {
+            assert_eq!((after, upto), (5, 6));
+            Some(entries.to_vec())
+        }), (0, true));
+        assert_eq!(old.ended_through.load(Relaxed), 6);
         assert!(old.keeps(0) && old.keeps(1));
 
-        // A candidate previously kept by linger must be rejected if that
-        // slot has been made again while the reader finished.
+        // Even while newer submissions keep binding `old` (advancing readers to 10),
+        // slot 0 retires as soon as `finished` reaches its frozen stamp (5), while
+        // slot 1 was overwritten with `new_generation` and stays untouched.
+        old.stamp_readers(&[&first], GRAPHICS, 10);
         let old_key = (1 << 32) | u64::from(entries[1]);
-        old.deferred_ended.lock().unwrap().push((1, old_key));
         let new_generation = (2 << 32) | 10;
         old.made[1].store(new_generation, Relaxed);
         HostHeap::update_reverse_index(&old.by_table_entry, 1, old_key, new_generation);
-        assert_eq!(old.sweep_ended_heap(base, 32, 3, 6, |after, upto| {
-            assert_eq!((after, upto), (5, 6));
-            Some(entries.to_vec())
-        }), (1, false));
-        assert_eq!(old.ended_through.load(Relaxed), 6);
+        assert_eq!(old.sweep_ended_heap(base, 32, 10, 5, 6, |_, _| panic!("no new ended entries")), (1, false));
         assert!(!old.keeps(0));
         assert!(old.keeps(1));
         assert_eq!(old.made[1].load(Relaxed), new_generation);

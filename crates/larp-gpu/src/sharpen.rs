@@ -711,21 +711,29 @@ pub(crate) fn prepare(list: &HostList, title: *mut c_void, upscale: [u32; 2], hd
     Output { title, hdr, prepared }
 }
 
+fn poison_copy_only(copy_only: &AtomicBool, succeeded: bool, may_poison: bool) -> bool {
+    !succeeded && may_poison && !copy_only.swap(true, Relaxed)
+}
+
 impl Output {
     fn direct(&self) -> Option<&ID3D12Resource> {
         self.prepared.as_ref().map(|p| &p.input).filter(|i| i.direct).map(|i| &i.texture)
     }
 
-    pub(crate) fn evaluate<R>(&self, list: &HostList, eval: impl FnOnce(*mut c_void) -> Option<R>) -> Option<R> {
+    pub(crate) fn evaluate<R>(
+        &self,
+        list: &HostList,
+        eval: impl FnOnce(*mut c_void) -> (Option<R>, bool),
+    ) -> Option<R> {
         let Some(input) = self.direct() else {
-            return eval(self.title);
+            return eval(self.title).0;
         };
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         unsafe { list.list.ResourceBarrier(&[crate::host::transition(input, read, write)]) };
-        let result = eval(input.as_raw());
+        let (result, may_poison) = eval(input.as_raw());
         unsafe { list.list.ResourceBarrier(&[crate::host::transition(input, write, read)]) };
-        if result.is_none() && !COPY_ONLY.swap(true, Relaxed) {
+        if poison_copy_only(&COPY_ONLY, result.is_some(), may_poison) {
             tracing::warn!("sharpening: NGX evaluation into the pass input failed; the copy path is used from now on");
         }
         result
@@ -1220,5 +1228,23 @@ mod tests {
         }
         assert_eq!(expand(1.5), FP16_MAX);
         assert_eq!(expand(-0.5), 0.0);
+    }
+
+    #[test]
+    fn deliberate_eval_skip_does_not_poison_copy_only() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use super::poison_copy_only;
+
+        let copy_only = AtomicBool::new(false);
+        // Deliberate hysteresis skip (result=None, may_poison=false) leaves COPY_ONLY untouched.
+        assert!(!poison_copy_only(&copy_only, false, false));
+        assert!(!copy_only.load(Relaxed));
+        // Successful evaluation never poisons COPY_ONLY.
+        assert!(!poison_copy_only(&copy_only, true, true));
+        assert!(!copy_only.load(Relaxed));
+        // A real NGX evaluation failure poisons COPY_ONLY once.
+        assert!(poison_copy_only(&copy_only, false, true));
+        assert!(copy_only.load(Relaxed));
+        assert!(!poison_copy_only(&copy_only, false, true));
     }
 }

@@ -7231,8 +7231,9 @@ impl Drop for Deferred {
 const UPLOAD_POOL_MIN: u64 = 64 << 10;
 const UPLOAD_POOL_MAX: u64 = 32 << 20;
 const UPLOAD_POOL_BUCKETS: usize = 10;
-const UPLOAD_POOL_CAP_BYTES: u64 = 256 << 20;
-const UPLOAD_POOL_SOFT_BYTES: u64 = 128 << 20;
+const UPLOAD_POOL_CAP_BYTES: u64 = 96 << 20;
+const UPLOAD_POOL_SOFT_BYTES: u64 = 48 << 20;
+const UPLOAD_POOL_WARM_MAX_CAP: u64 = 1 << 20;
 const UPLOAD_POOL_MAX_PER_BUCKET: usize = 16;
 const UPLOAD_POOL_IDLE_FRAMES: u64 = 600;
 
@@ -7413,6 +7414,8 @@ impl PoolTrim {
     fn run(self) {
         if let Self::Expired { now, ttl } = self {
             crate::mips::trim_idle(now, ttl);
+            crate::texevents::trim_video_staging_idle(now, ttl);
+            crate::list::trim_idle_lists();
         }
         trim_upload_pool(self);
         self.pending().store(false, Ordering::Relaxed);
@@ -7425,8 +7428,10 @@ impl PoolTrim {
         }
     }
 
-    fn upload_warm_floor(self) -> usize {
-        usize::from(matches!(self, Self::Expired { .. }))
+    /// Keep 1 warm entry only for sub-1 MiB buckets so large upload buffers
+    /// cannot pin 64 MiB `Kind::Upload` PC heaps indefinitely.
+    fn upload_warm_floor(self, cap: u64) -> usize {
+        usize::from(matches!(self, Self::Expired { .. }) && cap < UPLOAD_POOL_WARM_MAX_CAP)
     }
 
     fn upload_expired(self, returned_frame: u64, returned_at: std::time::Instant) -> bool {
@@ -7446,13 +7451,14 @@ pub(crate) fn trim_upload_pool_idle() {
 
 fn trim_upload_bucket<T>(
     bucket: &mut Vec<T>,
+    bucket_cap: u64,
     trim: PoolTrim,
     total: &AtomicU64,
     returned: impl Fn(&T) -> (u64, std::time::Instant, u64),
     evicted: &mut Vec<T>,
 ) {
     let mut i = 0;
-    while i < bucket.len().saturating_sub(trim.upload_warm_floor())
+    while i < bucket.len().saturating_sub(trim.upload_warm_floor(bucket_cap))
         && trim.upload_has_work(total.load(Ordering::Relaxed))
     {
         let (frame, at, cap) = returned(&bucket[i]);
@@ -7473,9 +7479,11 @@ fn trim_upload_pool(trim: PoolTrim) {
         if !trim.upload_has_work(UPLOAD_POOL_BYTES.load(Ordering::Relaxed)) {
             break;
         }
+        let bucket_cap = UPLOAD_POOL_MIN << idx;
         let mut bucket = UPLOAD_POOL_BUCKETS_LOCK[idx].lock().unwrap_or_else(|e| e.into_inner());
         trim_upload_bucket(
             &mut bucket,
+            bucket_cap,
             trim,
             &UPLOAD_POOL_BYTES,
             |entry| (entry.returned_frame, entry.returned_at, entry.cap),
@@ -7504,15 +7512,32 @@ mod upload_pool_idle_tests {
             let mut bucket = vec![(0, returned, cap), (1, returned + Duration::from_millis(1), cap)];
             let keep = bucket[1];
             let mut evicted = Vec::new();
-            trim_upload_bucket(&mut bucket, PoolTrim::Expired { now, ttl }, &total, |x| *x, &mut evicted);
+            trim_upload_bucket(&mut bucket, cap, PoolTrim::Expired { now, ttl }, &total, |x| *x, &mut evicted);
             assert_eq!(bucket, [keep]);
             assert_eq!(evicted, [(0, returned, cap)]);
             assert_eq!(total.load(Ordering::Relaxed), cap);
 
-            trim_upload_bucket(&mut bucket, PoolTrim::Expired { now: now + ttl, ttl }, &total, |x| *x, &mut evicted);
+            trim_upload_bucket(&mut bucket, cap, PoolTrim::Expired { now: now + ttl, ttl }, &total, |x| *x, &mut evicted);
             assert_eq!(bucket, [keep]);
             assert_eq!(evicted.len(), 1);
             assert_eq!(total.load(Ordering::Relaxed), cap);
+
+            // Large (>= 1 MiB) buckets drain completely on TTL expiry so they do not pin 64 MiB PC heaps.
+            let large_cap = UPLOAD_POOL_WARM_MAX_CAP;
+            let large_total = AtomicU64::new(large_cap);
+            let mut large_bucket = vec![(0, returned, large_cap)];
+            let mut large_evicted = Vec::new();
+            trim_upload_bucket(
+                &mut large_bucket,
+                large_cap,
+                PoolTrim::Expired { now, ttl },
+                &large_total,
+                |x| *x,
+                &mut large_evicted,
+            );
+            assert!(large_bucket.is_empty());
+            assert_eq!(large_evicted.len(), 1);
+            assert_eq!(large_total.load(Ordering::Relaxed), 0);
         }
     }
 
@@ -7525,11 +7550,11 @@ mod upload_pool_idle_tests {
         let total = AtomicU64::new(UPLOAD_POOL_SOFT_BYTES + cap);
         let mut bucket = vec![(1001, now, cap)];
         let mut evicted = Vec::new();
-        trim_upload_bucket(&mut bucket, trim, &total, |x| *x, &mut evicted);
+        trim_upload_bucket(&mut bucket, cap, trim, &total, |x| *x, &mut evicted);
         assert!(evicted.is_empty());
 
         bucket[0].0 = 1000;
-        trim_upload_bucket(&mut bucket, trim, &total, |x| *x, &mut evicted);
+        trim_upload_bucket(&mut bucket, cap, trim, &total, |x| *x, &mut evicted);
         assert!(bucket.is_empty());
         assert_eq!(evicted, [(1000, now, cap)]);
         assert_eq!(total.load(Ordering::Relaxed), UPLOAD_POOL_SOFT_BYTES);

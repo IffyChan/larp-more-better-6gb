@@ -5664,6 +5664,7 @@ fn video_pool_bucket(size: u64) -> Option<u64> {
 struct StagingEntry<T> {
     cap: u64,
     buf: Arc<T>,
+    last_used: std::time::Instant,
 }
 
 /// Lock-isolated staging buffer pool for Bink video planes (`512x512` looping
@@ -5686,8 +5687,10 @@ impl<T> StagingPool<T> {
     }
 
     fn try_acquire(&mut self, bucket: u64) -> Option<Arc<T>> {
+        let now = std::time::Instant::now();
         for entry in &mut self.entries {
             if entry.cap == bucket && Arc::get_mut(&mut entry.buf).is_some() {
+                entry.last_used = now;
                 return Some(entry.buf.clone());
             }
         }
@@ -5709,9 +5712,30 @@ impl<T> StagingPool<T> {
         }
         if self.entries.len() < self.max_entries && self.total_bytes.saturating_add(cap) <= self.max_bytes {
             self.total_bytes += cap;
-            self.entries.push(StagingEntry { cap, buf });
+            self.entries.push(StagingEntry { cap, buf, last_used: std::time::Instant::now() });
         }
     }
+
+    fn trim_idle(&mut self, now: std::time::Instant, ttl: std::time::Duration) -> Vec<Arc<T>> {
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let expired = now.saturating_duration_since(self.entries[i].last_used) >= ttl;
+            if expired && Arc::get_mut(&mut self.entries[i].buf).is_some() {
+                let removed = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.cap);
+                evicted.push(removed.buf);
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    }
+}
+
+pub(crate) fn trim_video_staging_idle(now: std::time::Instant, ttl: std::time::Duration) {
+    let evicted = VIDEO_STAGING.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(now, ttl);
+    drop(evicted);
 }
 
 static VIDEO_STAGING: Mutex<StagingPool<crate::host::PooledUpload>> =

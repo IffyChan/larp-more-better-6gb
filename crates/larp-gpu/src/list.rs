@@ -1475,7 +1475,8 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// 128: 45 host lists made a frame, 250 allocations a second, the card
 /// running packets 8% of the time; under vkd3d-proton they are pieces of
 /// larger allocations and 7 lists a frame were made).
-const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+const IDLE_MOST: (usize, u64) = (256, 128 << 20);
+const IDLE_TRIM_KEEP: usize = 128;
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
@@ -1484,6 +1485,31 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 // `Box<State>` (~2.8 KB) is the unit moved across `List`, `Detached`, and `SPARE_STATES` without copying.
 #[allow(clippy::vec_box)]
 static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
+
+/// Releases surplus idle `HostList`s (and their permanent committed PC budget /
+/// query-heap allocations) and spare `draw::State`s above `IDLE_TRIM_KEEP`
+/// outside the pool locks, called on periodic `PoolTrim::Expired` sweeps.
+pub(crate) fn trim_idle_lists() {
+    let mut dropped_lists = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        while idle.0.len() > IDLE_TRIM_KEEP {
+            // Drain oldest lists from the bottom (index 0) so hot LIFO lists stay warm.
+            let Idle(list, bytes) = idle.0.remove(0);
+            idle.1 = idle.1.saturating_sub(bytes);
+            dropped_lists.push(list);
+        }
+    }
+    drop(dropped_lists);
+    let mut dropped_states = Vec::new();
+    {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() > IDLE_TRIM_KEEP {
+            dropped_states.extend(spare.drain(IDLE_TRIM_KEEP..));
+        }
+    }
+    drop(dropped_states);
+}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> Box<crate::draw::State> {

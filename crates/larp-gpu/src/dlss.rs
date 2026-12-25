@@ -2099,6 +2099,14 @@ fn retire_idle_sr(feature: Arc<Feature>, idle_frames: u32, card_past_target: boo
 const RR_IDLE_GRACE_FRAMES: u32 = 300;
 const RR_IDLE_GRACE_FRAMES_TIGHT_VRAM: u32 = 8;
 const TIGHT_VRAM_MIB: u64 = 17_408;
+/// Consecutive frames without G-buffer guides required before creating a new
+/// ~632 MiB DLSS-SR fallback feature while RR is resident (prevents 1-frame
+/// transient NGX spikes and ~9 MiB residual leaks on scene cuts).
+const SR_CREATE_FALLBACK_HYSTERESIS: u32 = 5;
+
+fn sr_fallback_create_allowed(active_rr: bool, rr_resident: bool, streak: u32) -> bool {
+    !active_rr || !rr_resident || streak >= SR_CREATE_FALLBACK_HYSTERESIS
+}
 
 fn near_native(render: [u32; 2], upscale: [u32; 2]) -> bool {
     u64::from(render[0]) * 10 >= u64::from(upscale[0].max(1)) * 9
@@ -2217,6 +2225,10 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
+    /// Lock-free mirror of `rr_feature.feature.is_some()` for SR fallback hysteresis.
+    rr_resident: AtomicBool,
+    /// Consecutive frames that needed to create a fresh SR fallback while RR was resident.
+    sr_fallback_streak: AtomicU32,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -2384,6 +2396,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
+        rr_resident: AtomicBool::new(false),
+        sr_fallback_streak: AtomicU32::new(0),
         dispatches: AtomicU64::new(0),
         fsr,
         xess,
@@ -3534,6 +3548,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
             }
         } else {
             if let Some(old_rr) = detach_idle_rr(&ctx.rr_feature, true, true, 0) {
+                ctx.rr_resident.store(false, Relaxed);
                 retire_feature(old_rr);
             }
             if crate::gbuffer::watching() {
@@ -3543,6 +3558,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         if RR_BROKEN.load(Relaxed)
             && let Some(old_rr) = detach_idle_rr(&ctx.rr_feature, true, true, 0)
         {
+            ctx.rr_resident.store(false, Relaxed);
             retire_feature(old_rr);
         }
         if reset {
@@ -3734,7 +3750,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
         let mut rr_decode_why: Option<&'static str> = None;
         let mut raw_hit_recorded = false;
         let sharpened = crate::sharpen::prepare(list, out, upscale, ctx.flags & FFX_HDR != 0, !crate::nr::on());
-        let evaluated = sharpened.evaluate(list, |ngx_out| evaluate_with_sr_fallback(try_rr, |rr| {
+        let evaluated = sharpened.evaluate(list, |ngx_out| {
+            let mut sr_hysteresis_skipped = false;
+            let result = evaluate_with_sr_fallback(try_rr, |rr| {
             let wanted_preset = current_preset(ngx, rr);
             let (feature, old, recreate) = {
                 let mut slot = feature_slot(rr, &ctx.feature, &ctx.rr_feature)
@@ -3860,6 +3878,14 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                             }
                         }
                     }
+                    if !rr && !sr_fallback_create_allowed(
+                        active_rr,
+                        ctx.rr_resident.load(Relaxed),
+                        ctx.sr_fallback_streak.fetch_add(1, Relaxed).saturating_add(1),
+                    ) {
+                        sr_hysteresis_skipped = true;
+                        return None;
+                    }
                     crate::cardzones::own(list, CARD_UPSCALING);
                     let made = {
                         let rr_create = rr.then(|| RrCreateInputs {
@@ -3883,6 +3909,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                         }
                     };
                     let (old, recreate) = install(&mut slot, rr, asked, feature.clone(), &SR_BACKOFF, Instant::now);
+                    if rr {
+                        ctx.rr_resident.store(feature.is_some(), Relaxed);
+                    }
                     (feature, old, recreate)
                 }
             };
@@ -4036,7 +4065,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 crate::barriers::compute_uav(list);
             }
             healthy
-        }));
+        });
+            (result, !sr_hysteresis_skipped)
+        });
         let rr_why = rr_why.or(rr_decode_why);
         if active_rr && (rr_why.is_some() || evaluated.is_some_and(|(rr, _)| rr)) {
             rr_fell_back(rr_why);
@@ -4059,6 +4090,7 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                 note_rr_evaluated(rr);
             }
             if rr {
+                ctx.sr_fallback_streak.store(0, Relaxed);
                 let room = sr_room_now(render, upscale);
                 idle_sr = detach_idle_sr(&ctx.feature, &SR_BACKOFF, sr_idle_release_on(), room, dispatch)
                     .map(|(feature, idle_frames)| (feature, idle_frames, room == SrRoom::Pressed));
@@ -4069,6 +4101,9 @@ fn dispatch_recorded(ctx: &Context, desc: *const u8, title_list: This) -> u32 {
                     !active_rr || RR_BROKEN.load(Relaxed),
                     rr_idle_grace(vram_tight_for(render, upscale, dedicated_mib())),
                 );
+                if idle_rr.is_some() {
+                    ctx.rr_resident.store(false, Relaxed);
+                }
             }
             EVALUATED.fetch_add(1, Relaxed);
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
@@ -5702,6 +5737,33 @@ mod rr_tests {
             assert!(runs.evaluated(false));
         }
         assert!(!runs.evaluated(false), "the fifth consecutive fallback restores the stock denoisers");
+        // SR creation hysteresis: while RR is active and resident, suppress 1..4 frame
+        // transient SR feature creations and allow creation at frame 5+, including when
+        // same-frame RR attempts fail and fall through to SR.
+        let streak = AtomicU32::new(0);
+        for expected in 1..SR_CREATE_FALLBACK_HYSTERESIS {
+            let outcome = evaluate_with_sr_fallback(true, |rr| {
+                if rr {
+                    None
+                } else {
+                    let s = streak.fetch_add(1, Relaxed).saturating_add(1);
+                    assert_eq!(s, expected);
+                    sr_fallback_create_allowed(true, true, s).then_some((false, false))
+                }
+            }, || true);
+            assert_eq!(outcome, None);
+        }
+        let fifth = evaluate_with_sr_fallback(true, |rr| {
+            if rr {
+                None
+            } else {
+                let s = streak.fetch_add(1, Relaxed).saturating_add(1);
+                sr_fallback_create_allowed(true, true, s).then_some((false, false))
+            }
+        }, || true);
+        assert_eq!(fifth, Some((false, false)));
+        assert!(sr_fallback_create_allowed(true, false, 1));
+        assert!(sr_fallback_create_allowed(false, true, 1));
         for _ in 1..RR_RAW_AFTER_RECONSTRUCTIONS {
             assert!(!runs.evaluated(true));
         }

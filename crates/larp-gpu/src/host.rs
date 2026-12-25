@@ -1022,6 +1022,14 @@ fn ended_view_sweep_allowed(per_slot: bool, started: u64, finished: u64) -> bool
     per_slot || started <= finished
 }
 
+/// Bounds per-slot ended-view sweeps under `Host::submitted` to at most 4 Hz
+/// (`250 ms`) or bursts of `64+` newly ended views, preventing deferred entries
+/// from re-scanning on every submission while waiting for GPU retirement stamps.
+#[inline]
+const fn per_slot_sweep_due(now: u64, last_ms: u64, ended_now: u64, last_ended: u64, has_work: bool) -> bool {
+    has_work && (now.saturating_sub(last_ms) >= 250 || ended_now >= last_ended.saturating_add(64))
+}
+
 /// Runs under `Host::submitted`, which excludes publishing new readers while
 /// the sweep checks the previous readers and writes null descriptors.
 #[inline(never)]
@@ -1039,9 +1047,14 @@ fn sweep_ended_views(now: u64) {
     let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
     let has_deferred = crate::descriptor::has_deferred_ended();
     let late = crate::descriptor::host::late_ended_publications();
-    let should = has_deferred
-        || late != LAST_LATE_ENDED.load(Ordering::Relaxed)
-        || (ended_now > last_ended && (per_slot || ended_now >= last_ended + 32 || now >= last_ms + 5000));
+    let late_changed = late != LAST_LATE_ENDED.load(Ordering::Relaxed);
+    let should = if per_slot {
+        per_slot_sweep_due(now, last_ms, ended_now, last_ended, has_deferred || late_changed || ended_now > last_ended)
+    } else {
+        has_deferred
+            || late_changed
+            || (ended_now > last_ended && (ended_now >= last_ended + 32 || now >= last_ms + 5000))
+    };
     if should {
         LAST_ENDED.store(ended_now, Ordering::Relaxed);
         LAST_LATE_ENDED.store(late, Ordering::Relaxed);
@@ -1072,6 +1085,12 @@ fn ended_view_sweep_kill_switch_requires_global_quiescence() {
             assert!(ended_view_sweep_allowed(per_slot_view_sweep(), 12, 12));
         },
     );
+    // Per-slot sweep throttles deferred rescans to <= 4 Hz unless 64+ new views ended.
+    assert!(!per_slot_sweep_due(1100, 1000, 10, 10, true));
+    assert!(!per_slot_sweep_due(1249, 1000, 73, 10, true));
+    assert!(per_slot_sweep_due(1250, 1000, 10, 10, true));
+    assert!(per_slot_sweep_due(1005, 1000, 74, 10, true));
+    assert!(!per_slot_sweep_due(5000, 1000, 10, 10, false));
 }
 
 struct SubmitPhaseGuard(u64);
@@ -7231,8 +7250,8 @@ impl Drop for Deferred {
 const UPLOAD_POOL_MIN: u64 = 64 << 10;
 const UPLOAD_POOL_MAX: u64 = 32 << 20;
 const UPLOAD_POOL_BUCKETS: usize = 10;
-const UPLOAD_POOL_CAP_BYTES: u64 = 96 << 20;
-const UPLOAD_POOL_SOFT_BYTES: u64 = 48 << 20;
+const UPLOAD_POOL_CAP_BYTES: u64 = 128 << 20;
+const UPLOAD_POOL_SOFT_BYTES: u64 = 64 << 20;
 const UPLOAD_POOL_WARM_MAX_CAP: u64 = 1 << 20;
 const UPLOAD_POOL_MAX_PER_BUCKET: usize = 16;
 const UPLOAD_POOL_IDLE_FRAMES: u64 = 600;

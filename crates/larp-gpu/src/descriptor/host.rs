@@ -2102,6 +2102,22 @@ impl HostHeap {
         filter(&tracked)
     }
 
+    /// Inserts `(index, expected_key, retire_after)` into `deferred_queue` only
+    /// if `(index, expected_key)` is not already present, preserving queue
+    /// uniqueness by induction so [`process_ended_candidates`] can re-queue
+    /// `still_deferred` without allocating a deduplication set.
+    fn push_deferred_ended(
+        deferred_queue: &Mutex<Vec<(u32, u64, u64)>>,
+        index: u32,
+        expected_key: u64,
+        retire_after: u64,
+    ) {
+        let mut q = deferred_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !q.iter().any(|&(idx, key, _)| idx == index && key == expected_key) {
+            q.push((index, expected_key, retire_after));
+        }
+    }
+
     fn process_ended_candidates(
         deferred_queue: &Mutex<Vec<(u32, u64, u64)>>,
         newly_ended: Vec<(u32, u64)>,
@@ -2136,11 +2152,16 @@ impl HostHeap {
         let has_deferred = !still_deferred.is_empty();
         if has_deferred {
             let mut q = deferred_queue.lock().unwrap_or_else(|e| e.into_inner());
-            let mut seen: crate::host::FastSet<(u32, u64)> =
-                q.iter().map(|&(idx, key, _)| (idx, key)).collect();
-            for entry @ (idx, key, _) in still_deferred {
-                if seen.insert((idx, key)) {
-                    q.push(entry);
+            if q.is_empty() {
+                // Fast zero-allocation path: `still_deferred` is already deduplicated.
+                *q = still_deferred;
+            } else {
+                let mut seen: crate::host::FastSet<(u32, u64)> =
+                    q.iter().map(|&(idx, key, _)| (idx, key)).collect();
+                for entry @ (idx, key, _) in still_deferred {
+                    if seen.insert((idx, key)) {
+                        q.push(entry);
+                    }
                 }
             }
         }
@@ -3649,10 +3670,7 @@ impl HostHeap {
             {
                 let (started, finished) = crate::host::submissions();
                 let retire_after = stale_retire_stamp(self.last_readers(), started, finished);
-                self.deferred_ended
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((index, final_made, retire_after));
+                Self::push_deferred_ended(&self.deferred_ended, index, final_made, retire_after);
                 LATE_ENDED_PUBLICATIONS.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             drop(_made_guard);
@@ -6933,10 +6951,18 @@ mod tests {
         });
         assert_eq!((n2, more2), (1, true));
         // Slot 0 retired at 10; slot 1 remains deferred at 20 until finished >= 20.
+        // A late-ended race pushing the already-queued (1, 202) entry must not create a duplicate.
+        HostHeap::push_deferred_ended(&deferred, 1, 202, 25);
+        let (n_mid, more_mid) = HostHeap::process_ended_candidates(&deferred, vec![], 25, |_, key, r| {
+            ended_slot_ready(key, key, r, 15)
+        });
+        assert_eq!((n_mid, more_mid), (0, true));
+        assert_eq!(deferred.lock().unwrap().len(), 1);
         let (n3, more3) = HostHeap::process_ended_candidates(&deferred, vec![], 30, |_, key, r| {
             ended_slot_ready(key, key, r, 20)
         });
         assert_eq!((n3, more3), (1, false));
+        assert!(deferred.lock().unwrap().is_empty());
     }
 
     #[test]

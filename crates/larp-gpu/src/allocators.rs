@@ -32,30 +32,24 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
-/// One thread's reset-and-free allocators, by kind (FIFO so cold peak-inflated
-/// allocators cycle through and hit `MAX_RESETS` recycle instead of pinning
-/// NVIDIA UMD NonLocal commit forever at the bottom of a LIFO stack).
+/// One thread's reset-and-free allocators, by kind (LIFO for hot cache reuse,
+/// #5573; bounded by `FREE_CAP_OPT` / `SPIKE_LISTS_OPT` to cap NonLocal commit).
 struct Home<T> {
-    by_kind: Mutex<[std::collections::VecDeque<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; 2]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self {
-            by_kind: Mutex::new([
-                std::collections::VecDeque::new(),
-                std::collections::VecDeque::new(),
-            ]),
-        }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
     }
 
     fn push(&self, kind: usize, item: T, free_counts: &[AtomicUsize; 2]) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push_back(item);
+        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
         free_counts[kind].fetch_add(1, Relaxed);
     }
 
     fn pop(&self, kind: usize, free_counts: &[AtomicUsize; 2]) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop_front();
+        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
         if item.is_some() {
             free_counts[kind].fetch_sub(1, Relaxed);
         }
@@ -67,7 +61,7 @@ impl<T> Home<T> {
         let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
         for (kind, q) in by_kind.iter_mut().enumerate() {
             free_counts[kind].fetch_sub(q.len(), Relaxed);
-            drained.extend(q.drain(..));
+            drained.append(q);
         }
         drained
     }
@@ -204,8 +198,8 @@ fn recycle_due(resets: u32, recycle_at: u32) -> bool {
 
 const SPIKE_LISTS: u32 = 64;
 const FREE_CAP: usize = 24;
-const SPIKE_LISTS_OPT: u32 = 192;
-const FREE_CAP_OPT: usize = 32;
+const SPIKE_LISTS_OPT: u32 = 256;
+const FREE_CAP_OPT: usize = 48;
 
 /// `LARP_ALLOCATOR_POOL_OPT=0` reverts to the legacy `SPIKE_LISTS=64 / FREE_CAP=24`
 /// trim thresholds (default ON: prevents 8-worker per-frame command-allocator
@@ -569,9 +563,9 @@ mod tests {
 
         assert_eq!(light.pop(DIRECT, &free_counts), Some("light-1"));
         assert_eq!(light.pop(DIRECT, &free_counts), None);
-        // FIFO cycling ensures older/cold spike allocators rotate through and hit MAX_RESETS.
-        assert_eq!(heavy.pop(DIRECT, &free_counts), Some("heavy-1"));
+        // LIFO keeps hot allocators warm in CPU cache (#5573).
         assert_eq!(heavy.pop(DIRECT, &free_counts), Some("heavy-2"));
+        assert_eq!(heavy.pop(DIRECT, &free_counts), Some("heavy-1"));
         assert_eq!(light.pop(COPY, &free_counts), Some("light-copy"));
         assert_eq!(free_counts[DIRECT].load(Relaxed), 0);
         assert_eq!(free_counts[COPY].load(Relaxed), 0);

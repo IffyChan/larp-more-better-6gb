@@ -206,6 +206,7 @@ extern "C" HRESULT larp_d3d12ma_create_ramped(ID3D12Device* device, IDXGIAdapter
             pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
             pool.HeapFlags = holds(kind == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
             pool.BlockSize = tier_block(made, tier);
+            if (kind == 1) pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
             hr = made->allocator->CreatePool(&pool, &made->pools[kind][tier]);
         }
     }
@@ -263,6 +264,7 @@ extern "C" UINT32 larp_d3d12ma_enable_rrb(Heaps* heaps, ID3D12Device* device, UI
         pool.HeapFlags = holds(0) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = heaps->block;
         pool.MaxBlockCount = ram_blocks;
+        pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_LOW;
         if (SUCCEEDED(heaps->allocator->CreatePool(&pool, &heaps->rrb_pool))) {
             return static_cast<UINT32>(w + 1);
         }

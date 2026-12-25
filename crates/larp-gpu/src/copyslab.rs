@@ -192,6 +192,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
     };
     crate::host::name(&heap, || format!("copy slabs, class {} KiB", piece >> 10));
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Low);
     let mut pieces = Vec::with_capacity(n as usize);
     let now = Instant::now();
     for k in 0..n {

@@ -362,7 +362,7 @@ fn place(
     }
     let why = match zero_fill(host, &texture, layout) {
         Ok(()) => {
-            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+            crate::residency::set_heap_always(&host.device, &heap, crate::residency::Priority::Critical);
             return Ok((texture, size));
         }
         Err(InitError::Parked) => {

@@ -140,7 +140,9 @@ fn decide(mode: Mode, dedicated: u64) -> Option<bool> {
         Mode::On => Some(true),
         Mode::Off => Some(false),
         Mode::Auto if dedicated == 0 => None,
-        Mode::Auto => Some(!crate::heaps::low_end(dedicated)),
+        // Safe on <10 GiB cards after preserving Windows HIGH+size on RT/DS/UAV
+        // and ranking heaps in 10 MB steps (Darner #1180).
+        Mode::Auto => Some(true),
     }
 }
 
@@ -164,7 +166,7 @@ pub(crate) fn enabled() -> bool {
             on,
             mode = ?*MODE,
             dedicated_mb = dedicated >> 20,
-            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY=0|1|auto; auto is off under 10 GiB)"
+            "residency: WDDM tiered residency priorities (LARP_RESIDENCY_PRIORITY=0|1|auto)"
         );
         on
     })
@@ -204,7 +206,18 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    if !enabled() {
+        return;
+    }
+    set_heap_always(device, heap, priority);
+}
+
+/// Unconditionally sets the WDDM residency priority of an `ID3D12Heap` (gated
+/// only on device `ID3D12Device1` support, ignoring `LARP_RESIDENCY_PRIORITY=0`).
+/// Used for `placedrt` heaps so placing an RT in an `ID3D12Heap` never downgrades
+/// it below Windows' default `HIGH+size` priority for committed render targets.
+pub(crate) fn set_heap_always(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
+    if !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
@@ -848,18 +861,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_tags_from_10_gib_and_overrides_win_on_every_card() {
+    fn auto_mode_tags_all_cards_and_overrides_win_on_every_card() {
         let gib = |n: u64| n << 30;
-        for (dedicated, auto) in [
-            (gib(6), false),
-            (gib(8), false),
-            (gib(10) - 1, false),
-            (gib(10), true),
-            (gib(12), true),
-            (gib(16), true),
-            (gib(32), true),
-        ] {
-            assert_eq!(decide(Mode::Auto, dedicated), Some(auto), "auto at {dedicated}");
+        for dedicated in [gib(6), gib(8), gib(10) - 1, gib(10), gib(12), gib(16), gib(32)] {
+            assert_eq!(decide(Mode::Auto, dedicated), Some(true), "auto at {dedicated}");
             assert_eq!(decide(Mode::On, dedicated), Some(true), "forced on at {dedicated}");
             assert_eq!(decide(Mode::Off, dedicated), Some(false), "forced off at {dedicated}");
         }
@@ -878,8 +883,8 @@ mod tests {
     }
 
     #[test]
-    fn auto_leaves_a_6_gib_card_to_wddm() {
-        enabled_on_card(concat!(module_path!(), "::auto_leaves_a_6_gib_card_to_wddm"), "6144", None, false);
+    fn auto_tags_a_6_gib_card() {
+        enabled_on_card(concat!(module_path!(), "::auto_tags_a_6_gib_card"), "6144", None, true);
     }
 
     #[test]

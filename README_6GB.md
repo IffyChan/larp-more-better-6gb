@@ -29,6 +29,7 @@ The repository keeps `main` as an untouched mirror of upstream `larp-more-better
 | `00dee0a`, `82a902d` | `Darner RRB` (adapted) | Opt-in Reverse ReBAR (`LARP_RRB=1`): spill non-RT/DS/UAV textures, copies, and geometry to L0 RAM past `budget - margin` (`LARP_RRB_MARGIN_MB=0` triggers at 100% DXGI budget) |
 | `59a13bf`, `e56fd17` | `LMB #823` (adapted) | Fix long-session `HostHeap::kept` / `STALE_STRUCTURE_SLOTS` / upload-pool / Bink staging / `HostList` leaks; throttle per-slot descriptor sweep to `<= 4 Hz`, zero-alloc requeue, keep LIFO allocators (`256/48`) |
 | `61595ca` | fork | Unconditionally protect `placedrt` heaps (`HIGH+size`), set `HIGH` on D3D12MA RT/DS `pools[1]` and `LOW` on `rrb_pool` / `copyslab` L0 heaps, enable `Mode::Auto` residency on `<10 GiB` cards |
+| `0b95599` | `LMB #877`, `#871`, `#891`, `#884` | Set `TOUCH_FRAMES = 3` for steady-use descriptor views; direct guarded read of linear Bink video planes; post-warmup DXIL shedding (64 MiB / 60 s, `THREAD_PRIORITY_LOWEST`); save-buffer pager loan past lowered budget |
 
 ## RTX 2060 6 GB Log Comparison
 
@@ -86,6 +87,23 @@ On 6 GB cards without Resizable BAR, cutscene spikes past `~105%` DXGI budget hi
 | Hitches `>100 ms` (per min) | `10.9 / min` | `0.4 / min` (`-27×`) |
 | Peak DXGI VRAM / `>=105%` samples | `103.2%` / `0` (stalled at `100.4%`) | `109.4%` / `265` (no sticky stall) |
 | Errors | `0` | `0` |
+
+### `v0.8.1-6gb.4` 6-Hour Soak Check (`#877`, `#871`, `#891`, `#884`)
+
+5h 55m session (`167.2 min` active gameplay, `181.8 min` menu/AFK, `2006` gameplay windows, `overlay = off` in VISE, `LARP_RESIDENCY_PRIORITY = "1"`, `LARP_RRB = "1"`, `LARP_RRB_MARGIN_MB = "64"`):
+
+| Metric (active gameplay) | `v0.8.1-6gb.3` (56.2 min) | `v0.8.1-6gb.4` (167.2 min) |
+|---|---|---|
+| Avg draws/frame | `4062` | `4039` (peak `10813`) |
+| Base FPS (avg / med) | `24.86` / `24.30` | `26.17` / `26.40` (`~53` shown 2x) |
+| 5% low (p05) / `<20 FPS` / `<15 FPS` | `19.60` / `6.5%` / — | `20.40` / `2.9%` / `0.0%` |
+| Windows `>=28 FPS` | `25.0%` | `35.4%` |
+| Frame `p95` / `p99` | `46.3` / `50.1 ms` | `42.6` / `46.5 ms` |
+| Hitches `>100 ms` (per min) | `0.40 / min` (4h run) | `0.18 / min` (`30` total) |
+| CPU `preparing` (`#877`) | `6.95 ms` (`1.71 / 1k draws`) | `5.78 ms` (`1.43 / 1k draws`, `-16.4%`) |
+| Bink upload (`#871`) | `292.4 µs/call` | `231.9 µs/call` (`-20.7%`, `1.81M` calls) |
+| Post-warmup DXIL shed (`#891`) | `1` event | `2` events (`360.8 + 228.4 MB`, `0` reload failures) |
+| Sticky `60 ms` stalls / Errors | `0` / `0` | `0` / `0` (across `137` spikes into `105–108.1%`) |
 
 ## `lmb.toml` Overrides
 

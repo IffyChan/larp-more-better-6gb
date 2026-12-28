@@ -1,0 +1,92 @@
+# Reference lmb.toml preset for RTX 2060 6 GB (5945 MiB VRAM, ~5.1 GiB WDDM budget, no ReBAR)
+# Copy the relevant sections into your own lmb.toml (do NOT overwrite your [meta] game_dir / shader_hash / [controls] / [addons]).
+
+[meta]
+console = "series-s" # Lower base memory footprint than series-x
+
+[display]
+frame_pacing = "manual"
+frame_rate = 30
+gamma = 20
+hdr_brightness = 1.0
+hdr_peak_nits = 0
+resolution = "1664x936"
+window_mode = "fullscreen"
+
+[graphics]
+aniso_16 = true
+card_budget = 0
+directional_shadow_quality = "low"
+dlss_preset = "k"
+fg_backend = "xess"
+fg_camera = "projection"
+fg_multiplier = "2x"
+hair_tile_shadows = true # Prevents hair shadow artifacts
+latency_mode = "reflex"
+local_shadow_quality = "low"
+lod_scale = "0.25"
+low_memory = "on"
+motion_blur = false
+motion_blur_limit = 4.0
+motion_blur_scale = 0.5
+movies = "intro"
+rain_fix = true
+ray_reconstruction = false
+reflection_quality = "low"
+rr_mode = "ultra-perf"
+rr_rt_blend = "off"
+rt_gi_ultra = false
+rt_ultra = "off"
+scaling_mode = "default"
+sharpen_mode = "cas"
+sharpening = 0.3
+soft_shadows = "low"
+stream_budget = 4000 # MB cap for streamed title memory (tune 3600–4000 for 6 GB)
+texture_bias = "auto"
+texture_detail = "max 1024 px" # Biggest single VRAM saver on 6 GB cards
+tree_tessellation = false
+ui_half = "off"
+upscaler = "dlss"
+upscaler_mode = "perf"
+view_distance = 0.75
+volumetrics_quality = "low"
+vram_limit = "off"
+water_disturber_order = true
+water_quality = "low"
+weather_fix = true
+
+[raw_block]
+bvh_quality = "low" # Shrinks RT BVH memory (~150 MiB peak saved in stress tests)
+directional_screen_space_shadow_quality = "0" # NVIDIA workaround for blocky sun shadows
+global_illumination_quality = "medium" # Keep medium to avoid GI flicker patches
+grass_lod = "0.5"
+hair_gpu_memory_budget = "low"
+hair_simulation_quality = "low"
+imposter_quality = "medium" # Reduces distant foliage/tree shimmer
+mirror_quality = "low"
+particle_quality = "low"
+pom_quality = "low"
+rt_directional_shadows = "low" # Paired with directional_screen_space_shadow_quality = "0"
+rt_dynamic_shadows = false
+rt_lod_light_shadows = false
+shadow_grass_shadows = "low"
+shadow_long_shadows = false # Helps sunset/evening frame times
+shadow_particle_shadows = false
+small_cull_threshold = "1"
+tessellation = "low"
+tree_quality = "medium" # Significantly reduces tree artifacts vs low
+vrs_enabled = true # Hardware Variable Rate Shading (Turing+)
+water_reflection_res_x = "256"
+water_reflection_res_y = "128"
+
+[overrides]
+LARP_BUDGET_FIT = "0"
+LARP_CPU_VARIANT = "x86-64-v3"
+LARP_KEPT_HOLES_CREDIT = "0"
+LARP_RESIDENCY_PRIORITY = "1" # Prevents WDDM sticky 60 ms RT/DS demotion stalls
+LARP_RRB = "1" # Reverse ReBAR: spill non-RT overflow to L0 RAM past DXGI budget
+LARP_RRB_MARGIN_MB = "64"
+LARP_TEXTURE_DETAIL = "1024"
+
+[launcher]
+allow_custom_binary = true

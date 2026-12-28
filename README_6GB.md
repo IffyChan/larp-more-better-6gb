@@ -105,7 +105,23 @@ On 6 GB cards without Resizable BAR, cutscene spikes past `~105%` DXGI budget hi
 | Post-warmup DXIL shed (`#891`) | `1` event | `2` events (`360.8 + 228.4 MB`, `0` reload failures) |
 | Sticky `60 ms` stalls / Errors | `0` / `0` | `0` / `0` (across `137` spikes into `105–108.1%`) |
 
-## `lmb.toml` Overrides
+### `[raw_block]` Tweaks Verification (104.8 min + 51.2 min)
+
+Tested on `v0.8.1-6gb.4` (`0b95599`) with the settings in [`lmb.6gb.example.toml`](lmb.6gb.example.toml) (flight, city combat, and 6-star chaos):
+
+| Metric (active gameplay) | Baseline (`167.2 min`, pre-`raw_block`) | Run 1 (`104.8 min`) | Run 2 (`51.2 min`) |
+|---|---|---|---|
+| Avg draws/frame (peak) | `4039` (`10813`) | `4265` (`12728`) | `5186` (`10635`) |
+| Base FPS (avg / med) | `26.17` / `26.40` | `26.84` / `27.60` (`~55` 2x) | `25.01` / `25.30` (`~51` 2x) |
+| Windows `>=28 FPS` | `35.4%` | `45.6%` | `16.9%` (heavier scene) |
+| Frame `p95` / `p99` | `42.6` / `46.5 ms` | `41.0` / `43.9 ms` | `45.3` / `49.0 ms` |
+| GPU wait (avg) | `0.94 ms` | `1.20 ms` | `0.15 ms` |
+| DXGI VRAM avg / peak / `>=105%` | `99.9%` / `108.1%` / `137` | `95.5%` / `101.0%` / `0` | `97.0%` / `105.2%` / `1` |
+| Sticky `60 ms` stalls / desc overflows | `0` / — | `0` / `0` | `0` / `0` |
+
+## Example Config & `lmb.toml` Overrides
+
+See [`lmb.6gb.example.toml`](lmb.6gb.example.toml) for the full sanitized preset used in the benchmarks (`console = "series-s"`, `1664x936`, `stream_budget = 4000`, `texture_detail = "max 1024 px"`, DLSS `perf` preset K, XeSS FG `2x`, 22 `[raw_block]` keys including `tree_quality = "medium"` / `imposter_quality = "medium"` / `directional_screen_space_shadow_quality = "0"` / `vrs_enabled = true`, and the `[overrides]` below). Copy only the relevant sections into your own `lmb.toml` so your `game_dir`, `shader_hash`, `[controls]`, and `[addons]` stay intact.
 
 ```toml
 [launcher]
